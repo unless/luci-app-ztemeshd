@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# rpcd plugin shim.  Keeps the original LuCI ubus object `luci.ztemeshd`
+# (status / restart / devices / reboot_node / light_node) alive; the Rust
+# controller answers over its own loopback HTTP endpoint.
+RUNDIR=${ZTE_MESH_RUNDIR:-/run/ztemeshd}
+exec /usr/sbin/ztemeshd --rundir "$RUNDIR" --rpcd "$@"

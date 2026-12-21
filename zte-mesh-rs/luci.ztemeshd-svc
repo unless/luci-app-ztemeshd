@@ -1,0 +1,52 @@
+#!/bin/sh
+# Scoped rpcd plugin: maps luci.ztemeshd-svc ubus calls strictly to
+# /etc/init.d/ztemeshd lifecycle actions.  This is the same mechanism the
+# FTTR subsystem uses for its master switch (enable/disable also toggle the
+# boot-time autostart flag, not just the running process).
+INIT_SCRIPT="/etc/init.d/ztemeshd"
+
+run_action() {
+	action="$1"
+	if [ ! -x "$INIT_SCRIPT" ]; then
+		printf '{"ok":false,"code":127,"error":"init script missing"}\n'
+		exit 1
+	fi
+	if "$INIT_SCRIPT" "$action" </dev/null >/dev/null 2>&1; then
+		printf '{"ok":true,"code":0}\n'
+		exit 0
+	else
+		rc=$?
+		printf '{"ok":false,"code":%d}\n' "$rc"
+		exit 1
+	fi
+}
+
+case "$1" in
+	list)
+		printf '{"status":{},"start":{},"stop":{},"restart":{},"enable":{},"disable":{}}\n'
+		;;
+	call)
+		case "$2" in
+			status)
+				if [ -x "$INIT_SCRIPT" ]; then
+					enabled=false
+					running=false
+					"$INIT_SCRIPT" enabled </dev/null >/dev/null 2>&1 && enabled=true
+					"$INIT_SCRIPT" running </dev/null >/dev/null 2>&1 && running=true
+					printf '{"known":true,"enabled":%s,"running":%s}\n' "$enabled" "$running"
+				else
+					printf '{"known":false,"enabled":false,"running":false}\n'
+				fi
+				;;
+			start)   run_action start ;;
+			stop)    run_action stop ;;
+			restart) run_action restart ;;
+			enable)  run_action enable ;;
+			disable) run_action disable ;;
+			*)
+				printf '{"error":"unsupported method"}\n'
+				exit 1
+				;;
+		esac
+		;;
+esac

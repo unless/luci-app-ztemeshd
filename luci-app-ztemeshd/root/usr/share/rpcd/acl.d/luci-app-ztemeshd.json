@@ -1,0 +1,40 @@
+{
+	"luci-app-ztemeshd": {
+		"description": "Grant access to the native Rust ZTE Mesh controller",
+		"read": {
+			"ubus": {
+				"luci.ztemeshd": [
+					"status",
+					"devices"
+				],
+				"luci.ztemeshd-svc": [
+					"status"
+				]
+			},
+			"uci": [
+				"ztemeshd"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.ztemeshd": [
+					"restart",
+					"reboot_node",
+					"light_node",
+					"forget_node",
+					"client_action"
+				],
+				"luci.ztemeshd-svc": [
+					"start",
+					"stop",
+					"restart",
+					"enable",
+					"disable"
+				]
+			},
+			"uci": [
+				"ztemeshd"
+			]
+		}
+	}
+}

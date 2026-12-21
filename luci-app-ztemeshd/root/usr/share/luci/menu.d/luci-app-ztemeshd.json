@@ -1,0 +1,14 @@
+{
+	"admin/network/ztemeshd": {
+		"title": "ZTE Mesh (Rust)",
+		"order": 62,
+		"action": {
+			"type": "view",
+			"path": "network/ztemeshd"
+		},
+		"depends": {
+			"acl": [ "luci-app-ztemeshd" ],
+			"uci": { "ztemeshd": true }
+		}
+	}
+}

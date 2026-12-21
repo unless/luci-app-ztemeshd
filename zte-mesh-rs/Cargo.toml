@@ -1,0 +1,22 @@
+[package]
+name = "zte-mesh-rs"
+version = "1.0.0"
+edition = "2021"
+description = "Native Rust control plane for ZTE mesh ONTs - no arm32 sandbox, no vendor binaries, no third-party crates"
+license = "GPL-2.0-only"
+
+[[bin]]
+name = "ztemeshd"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 0
