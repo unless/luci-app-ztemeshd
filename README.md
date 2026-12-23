@@ -6,6 +6,12 @@
 
 适用于 aarch64（cortex-a53）OpenWrt / ImmortalWrt，需带 LuCI 与 rpcd。
 
+
+> **分支 `system-4addr`（实验）**：4addr 回程改由系统 hostapd 负责——
+> 回程槽写入 UCI `wds=1`，由 hostapd/mac80211 自动创建并桥接 AP_VLAN；
+> 原自带 nl80211 AP_VLAN 管理器默认关闭（`ZTEMESH_CUSTOM_4ADDR=1` 可回退对比）。
+>
+
 ## 目录结构
 
 ```

@@ -31,6 +31,15 @@ fn timestamp() -> String {
     format!("{h:02}:{mi:02}:{:02}", secs % 60)
 }
 
+/// System 4-address backhaul is the default on this branch: localwifi writes
+/// `wds=1` on the backhaul BSS and hostapd/mac80211 creates and bridges the
+/// per-station AP_VLAN itself.  The hand-written nl80211 AP_VLAN manager is
+/// kept only as an A/B fallback; set ZTEMESH_CUSTOM_4ADDR=1 to re-enable it.
+fn custom_4addr_manager() -> bool {
+    matches!(std::env::var("ZTEMESH_CUSTOM_4ADDR").ok().as_deref(),
+             Some("1") | Some("true") | Some("yes"))
+}
+
 /// Hours east of UTC, derived from the system timezone instead of assuming
 /// UTC+8.  `ZTE_TZ_OFFSET` still wins for explicit overrides; otherwise the
 /// POSIX TZ string in /etc/TZ is parsed (`CST-8` -> +8, `UTC0` -> 0,
@@ -4932,13 +4941,16 @@ impl Engine {
         }
     }
 
-    /// Maintain the 4-address backhaul data path.
+    /// Maintain the hand-written 4-address backhaul data path (opt-in legacy).
     ///
-    /// hostapd would normally build one AP_VLAN netdev per 4-address station
-    /// and bridge it, but it names that netdev `<parent>.sta<N>`, and this
-    /// vendor 802.11 stack rejects that creation with EPERM.  The kernel only
-    /// needs NEW_INTERFACE(AP_VLAN,4ADDR) -> up -> SET_STATION(STA_VLAN), so
-    /// the controller drives the sequence itself; nl80211.rs documents why the
+    /// On this branch hostapd owns 4-address ports: localwifi sets `wds=1` on
+    /// the backhaul BSS and hostapd/mac80211 builds and bridges the AP_VLAN
+    /// itself, so this manager is only called when `ZTEMESH_CUSTOM_4ADDR=1`.
+    /// The old path remains here for A/B testing:
+    /// hostapd used to name its netdev `<parent>.sta<N>`, and this vendor
+    /// 802.11 stack rejected that creation with EPERM.  The kernel only needs
+    /// NEW_INTERFACE(AP_VLAN,4ADDR) -> up -> SET_STATION(STA_VLAN), so the
+    /// controller drove the sequence itself; nl80211.rs documents why the
     /// order is mandatory.  Runs every two seconds from the housekeeping
     /// thread; `debugfs_stations()` is the liveness probe, the netlink dump is
     /// only a fallback for kernels without debugfs.
@@ -5188,6 +5200,14 @@ impl Engine {
                 lock_wr(&self.state).config_error = e;
             }
         }
+        self.log(format!(
+            "4addr backhaul path: {}",
+            if custom_4addr_manager() {
+                "custom nl80211 AP_VLAN manager (ZTEMESH_CUSTOM_4ADDR=1)"
+            } else {
+                "system hostapd wds=1"
+            }
+        ));
         let rx = self.clone();
         thread::spawn(move || rx.receive_loop());
 
@@ -5309,7 +5329,12 @@ impl Engine {
                 }
                 house.reconcile();
                 house.link_transitions();
-                house.manage_backhaul_ports();
+                // System 4addr is the default on this branch: hostapd owns
+                // AP_VLAN creation via `wds=1`, so the hand-written manager
+                // is only invoked as an opt-in fallback.
+                if custom_4addr_manager() {
+                    house.manage_backhaul_ports();
+                }
             }
         });
     }

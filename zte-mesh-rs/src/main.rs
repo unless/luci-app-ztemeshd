@@ -56,7 +56,7 @@ USAGE:
   ztemeshd --probe-m2 [24g|5g|both] [SECONDS]
                               enrollee-side probe: send M1, decrypt the M2
   ztemeshd --ports list|add|del|find ...
-                              AP_VLAN (4-address) port manager
+                              legacy AP_VLAN (4-address) port manager (opt-in)
   ztemeshd --dump-config      print the default UCI configuration
   ztemeshd --help | --version
 
@@ -65,6 +65,9 @@ ENVIRONMENT:
   ZTE_MESH_RUNDIR   run directory    (default /run/ztemeshd)
   ZTE_MESH_IFACE    1905 interface   (default: main.iface from the config)
   ZTE_PROBE_MAC     override the probe source MAC (--probe-m2 only)
+  ZTEMESH_CUSTOM_4ADDR=1
+                    use the legacy hand-written nl80211 4addr port manager
+                    instead of system hostapd `wds=1` (default: system)
 ";
 
 const LOCK_EX: c_int = 2;

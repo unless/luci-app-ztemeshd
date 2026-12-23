@@ -595,6 +595,13 @@ target 列表由控制器显式提供（最多 16 个 {BSSID, opclass, channel}�
 
 ### 3.14 4addr 回程端口（`manage_backhaul_ports`）
 
+> **分支 `system-4addr` 起改为优先使用系统 4addr**：`localwifi.rs` 在回程槽
+> 写入 UCI `wds=1`，由 hostapd/mac80211 自动创建并桥接 AP_VLAN；
+> `engine.rs` 的管家线程默认**不再调用** `manage_backhaul_ports()`，
+> 仅当 `ZTEMESH_CUSTOM_4ADDR=1` 时启用下面这套自带实现做 A/B 对比。
+> 启动日志会打印 `4addr backhaul path: system hostapd wds=1`。
+
+以下是自带实现的原理（opt-in 回退时仍适用）：
 hostapd 本该为每个 4addr station 建 AP_VLAN 并桥接，但它起的名字 `<parent>.sta<N>`
 在这块板子上被厂商 802.11 栈以 EPERM 拒绝，且没有配置开关。
 内核只需要三步，顺序**不可交换**：

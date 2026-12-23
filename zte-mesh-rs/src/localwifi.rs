@@ -564,9 +564,10 @@ fn slot_matches(sections: &[(String, String, Vec<(String, String)>)], t: &Target
         return false;
     }
     // Keys this module owns outright must match in both directions.  Subset
-    // comparison alone would let a stale `wds=1` survive forever, and hostapd
-    // would keep trying to build a 4-address port under the one netdev name
-    // this vendor stack rejects.
+    // comparison alone would let a stale `wds=1` survive on a front slot, and
+    // hostapd would keep trying to build a 4-address port there.  Only the
+    // backhaul slot carries `wds=1` (system-managed 4addr); front slots must
+    // have it cleared, and `multi_ap` is never set on any slot.
     for k in ["wds", "multi_ap"] {
         let want = t.opts.iter().find(|(kk, _)| *kk == k)
             .map(|(_, v)| v.clone()).unwrap_or_default();
@@ -705,6 +706,15 @@ pub fn apply(cfg: &Config) -> Result<String, String> {
             }
             opts.push(("hidden", if hidden && on { "1" } else { "0" }.to_string()));
             opts.push(("disabled", if on { "0" } else { "1" }.to_string()));
+            // System 4-address backhaul (new branch experiment): `wds=1` asks
+            // hostapd/mac80211 to create the AP_VLAN port for each 4-address
+            // station and bridge it itself, instead of the hand-written
+            // nl80211 manager in nl80211.rs.  Only the backhaul slot carries
+            // 4-address frames; front slots keep `wds` unset (slot_matches
+            // clears any stale value on rebuild).
+            if plan.role == "backhaul" {
+                opts.push(("wds", "1".to_string()));
+            }
             // 802.11k/v: enable RRM (neighbor reports) + BSS transition +
             // WNM on every locally-managed BSS.  Constant across on/off so
             // slot_matches stays stable (no rebuild churn on slot toggle).
@@ -730,10 +740,13 @@ pub fn apply(cfg: &Config) -> Result<String, String> {
             // plain main BSS — the mere presence of a flagged BSS on the radio
             // is enough.  So NO slot carries the flag; every BSS is a plain AP.
             // Nothing is lost: role/backhaul semantics travel in the encrypted
-            // M2 (`00 37 2a 06 01 <role>`) and 0x0004, and the 4-address
-            // AP_VLAN port is built directly over nl80211 (see nl80211.rs),
-            // with no `wds=1` / hostapd help.  A backhaul slot still needs
-            // WPA2 for WSC/4-addr pairing, so an open one is reported here.
+            // M2 (`00 37 2a 06 01 <role>`) and 0x0004.  On this branch the
+            // 4-address backhaul data path is left to the system: the backhaul
+            // slot sets `wds=1` above so hostapd/mac80211 builds and bridges
+            // the AP_VLAN ports itself.  The hand-written nl80211 manager
+            // (nl80211.rs) stays opt-in only (`ZTEMESH_CUSTOM_4ADDR=1`).
+            // A backhaul slot still needs WPA2 for WSC/4-addr pairing, so an
+            // open one is reported here.
             if on && plan.role == "backhaul" && security == "none" {
                 bh_open.push(format!("{band} slot{}", plan.idx));
             }
