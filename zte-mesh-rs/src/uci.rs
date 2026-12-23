@@ -271,6 +271,12 @@ pub struct Main {
     pub bridge: String,
     pub mesh_role: String,      // master | slave | agent (legacy main/auto accepted)
     pub apply_local: bool,
+    /// 4-address backhaul implementation (experiment branch only):
+    /// false = system hostapd (`wds=1` + `multi_ap=1`, hostapd builds and
+    /// bridges the AP_VLAN port), true = ztemeshd's own nl80211 AP_VLAN
+    /// manager (`manage_backhaul_ports`).  Exposed as the switch in the
+    /// LuCI advanced settings page.
+    pub custom_4addr: bool,
     pub mesh_compatible: bool,
     pub mlo_enable: bool,
     pub wifi_dual_band_sync: bool,
@@ -334,6 +340,7 @@ impl Default for Main {
             bridge: "br-lan".into(),
             mesh_role: "master".into(),
             apply_local: false,
+            custom_4addr: false,
             mesh_compatible: true,
             mlo_enable: false,
             wifi_dual_band_sync: false,
@@ -384,6 +391,7 @@ impl Config {
                 if r == "main" || r == "auto" { "master".into() } else { r }
             },
             apply_local: bool_of(g("apply_local"), legacy),
+            custom_4addr: bool_of(g("custom_4addr"), false),
             mesh_compatible: bool_of(g("mesh_compatible"), true),
             mlo_enable: bool_of(g("mlo_enable"), false),
             wifi_dual_band_sync: bool_of(g("wifi_dual_band_sync"), false),
@@ -479,6 +487,7 @@ impl Config {
             kv("bridge", m.bridge.clone()),
             kv("mesh_role", m.mesh_role.clone()),
             kv("apply_local", b(m.apply_local)),
+            kv("custom_4addr", b(m.custom_4addr)),
             kv("mesh_compatible", b(m.mesh_compatible)),
             kv("mlo_enable", b(m.mlo_enable)),
             kv("wifi_dual_band_sync", b(m.wifi_dual_band_sync)),
@@ -779,6 +788,7 @@ impl Main {
         crate::obj! {
             "bridge" => self.bridge,
             "mesh_role" => self.mesh_role, "apply_local" => self.apply_local,
+            "custom_4addr" => self.custom_4addr,
             "mesh_compatible" => self.mesh_compatible, "mlo_enable" => self.mlo_enable,
             "wifi_dual_band_sync" => self.wifi_dual_band_sync,
             "wifi_5g_suffix" => self.wifi_5g_suffix,
@@ -826,6 +836,7 @@ impl Config {
             bridge: json::gs(&m, "bridge", &d.bridge),
             mesh_role: json::gs(&m, "mesh_role", "master"),
             apply_local: json::gb(&m, "apply_local", false),
+            custom_4addr: json::gb(&m, "custom_4addr", false),
             mesh_compatible: json::gb(&m, "mesh_compatible", true),
             mlo_enable: json::gb(&m, "mlo_enable", false),
             wifi_dual_band_sync: json::gb(&m, "wifi_dual_band_sync", false),

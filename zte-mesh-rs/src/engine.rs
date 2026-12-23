@@ -31,13 +31,18 @@ fn timestamp() -> String {
     format!("{h:02}:{mi:02}:{:02}", secs % 60)
 }
 
-/// System 4-address backhaul is the default on this branch: localwifi writes
-/// `wds=1` on the backhaul BSS and hostapd/mac80211 creates and bridges the
-/// per-station AP_VLAN itself.  The hand-written nl80211 AP_VLAN manager is
-/// kept only as an A/B fallback; set ZTEMESH_CUSTOM_4ADDR=1 to re-enable it.
-fn custom_4addr_manager() -> bool {
-    matches!(std::env::var("ZTEMESH_CUSTOM_4ADDR").ok().as_deref(),
-             Some("1") | Some("true") | Some("yes"))
+/// 4-address backhaul implementation switch.
+///
+/// `main.custom_4addr=0` (default, system path): localwifi writes `wds=1` +
+/// `multi_ap=1` on the backhaul BSS and hostapd/mac80211 creates and bridges
+/// the per-station AP_VLAN itself.  `main.custom_4addr=1` (LuCI advanced
+/// switch): localwifi clears both options and the hand-written nl80211
+/// AP_VLAN manager below owns the ports.  The old env override
+/// `ZTEMESH_CUSTOM_4ADDR=1` is still honoured for one-off debugging.
+fn custom_4addr_manager(cfg: &Config) -> bool {
+    cfg.main.custom_4addr
+        || matches!(std::env::var("ZTEMESH_CUSTOM_4ADDR").ok().as_deref(),
+                    Some("1") | Some("true") | Some("yes"))
 }
 
 /// Hours east of UTC, derived from the system timezone instead of assuming
@@ -5200,14 +5205,15 @@ impl Engine {
                 lock_wr(&self.state).config_error = e;
             }
         }
-        self.log(format!(
-            "4addr backhaul path: {}",
-            if custom_4addr_manager() {
-                "custom nl80211 AP_VLAN manager (ZTEMESH_CUSTOM_4ADDR=1)"
+        let path = {
+            let eff = lock_rd(&self.effective);
+            if custom_4addr_manager(&eff) {
+                "custom nl80211 AP_VLAN manager (main.custom_4addr=1)"
             } else {
-                "system hostapd wds=1"
+                "system hostapd wds=1 + multi_ap=1 (main.custom_4addr=0)"
             }
-        ));
+        };
+        self.log(format!("4addr backhaul path: {path}"));
         let rx = self.clone();
         thread::spawn(move || rx.receive_loop());
 
@@ -5329,10 +5335,15 @@ impl Engine {
                 }
                 house.reconcile();
                 house.link_transitions();
-                // System 4addr is the default on this branch: hostapd owns
-                // AP_VLAN creation via `wds=1`, so the hand-written manager
-                // is only invoked as an opt-in fallback.
-                if custom_4addr_manager() {
+                // main.custom_4addr selects who owns the 4addr ports: system
+                // hostapd (wds=1 + multi_ap=1) or the hand-written manager.
+                // Re-read every tick so the LuCI switch applies without a
+                // service restart (localwifi rebuilds the backhaul slot).
+                let custom_4addr = {
+                    let eff = lock_rd(&house.effective);
+                    custom_4addr_manager(&eff)
+                };
+                if custom_4addr {
                     house.manage_backhaul_ports();
                 }
             }

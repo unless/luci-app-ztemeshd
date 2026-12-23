@@ -66,8 +66,9 @@ ENVIRONMENT:
   ZTE_MESH_IFACE    1905 interface   (default: main.iface from the config)
   ZTE_PROBE_MAC     override the probe source MAC (--probe-m2 only)
   ZTEMESH_CUSTOM_4ADDR=1
-                    use the legacy hand-written nl80211 4addr port manager
-                    instead of system hostapd `wds=1` (default: system)
+                    force the hand-written nl80211 4addr port manager for this
+                    run (debug override of main.custom_4addr, whose default 0
+                    selects system hostapd `wds=1` + `multi_ap=1`)
 ";
 
 const LOCK_EX: c_int = 2;
@@ -1441,6 +1442,21 @@ fn selftest() -> i32 {
             && localwifi::multi_ap_value("spare").is_none()
             && localwifi::multi_ap_value("guest").is_none()
             && localwifi::multi_ap_value("backhaul") == Some("1"));
+        // 4addr implementation switch: default must be system hostapd; the
+        // LuCI advanced switch flips it to the custom nl80211 manager and the
+        // UCI round-trip must preserve it.
+        {
+            let def = Config::default();
+            check("custom_4addr defaults to system 4addr", !def.main.custom_4addr);
+            let mut c = def.clone();
+            c.main.custom_4addr = true;
+            let txt = c.to_uci().render();
+            check("custom_4addr survives UCI round-trip",
+                txt.contains("option custom_4addr '1'")
+                && Config::from_uci(&crate::uci::UciDoc::parse(&txt)).main.custom_4addr);
+            let back = Config::from_json(&c.to_json());
+            check("custom_4addr survives JSON round-trip", back.main.custom_4addr);
+        }
         // 802.11k/v: locally-managed APs enable RRM + BTM + WNM via the UCI
         // keys OpenWrt hostapd.sh understands.  802.11r is deliberately absent.
         let kv = localwifi::kv_opts();

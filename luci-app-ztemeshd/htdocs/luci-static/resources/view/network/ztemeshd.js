@@ -108,7 +108,7 @@ var PWR = [
 ];
 
 var MAIN_KEYS = [
-	'bridge', 'mesh_role', 'apply_local',
+	'bridge', 'mesh_role', 'apply_local', 'custom_4addr',
 	'mesh_compatible', 'mlo_enable',
 	'wifi_dual_band_sync', 'wifi_5g_suffix',
 	'wifi_24g_enabled', 'wifi_24g_ssid', 'wifi_24g_key', 'wifi_24g_hidden', 'wifi_24g_security',
@@ -139,7 +139,7 @@ var F = function (k, l, t, o) {
 	return f;
 };
 var MAIN_DEFAULTS = {
-	bridge: 'br-lan', mesh_role: 'master', apply_local: '0', mesh_compatible: '1',
+	bridge: 'br-lan', mesh_role: 'master', apply_local: '0', custom_4addr: '0', mesh_compatible: '1',
 	mlo_enable: '0', wifi_dual_band_sync: '0', wifi_5g_suffix: '-5G',
 	wifi_24g_enabled: '1', wifi_24g_ssid: 'ZTE-MESH-2.4G', wifi_24g_key: 'zte123456',
 	wifi_24g_hidden: '0', wifi_24g_security: 'psk-mixed', wifi_24g_beacon_interval: '100',
@@ -1534,11 +1534,15 @@ function renderTimerCard() {
 
 function renderAdvanced() {
 	var wrap = E('div', { 'class': 'ztm-stack' });
-	// 「兼容原厂 Mesh」紧跟卡片标题（标题右侧开关）。
+	// 「兼容原厂 Mesh」紧跟卡片标题（标题右侧开关）；4addr 回程实现开关
+	// 放在同一组，用于在系统 hostapd 与自研 nl80211 管理两种模式间切换。
 	var headSw = E('div', { 'class': 'ztm-head-switches' });
 	headSw.appendChild(field(F('mesh_compatible', _('兼容原厂 Mesh'), 'bool'), 'main.mesh_compatible'));
+	headSw.appendChild(field(F('custom_4addr', _('自研 4addr 回程'), 'bool'), 'main.custom_4addr'));
 	var ctrl = card(_('IEEE 1905.1 参数'), _('控制器身份与诊断通道'), headSw);
 	CTRL.forEach(function (f) { ctrl.appendChild(field(f, 'main.' + f.k)); });
+	ctrl.appendChild(E('p', { 'class': 'ztm-desc' },
+		_('4addr 回程实现：关闭＝系统 hostapd（回程槽写 wds=1 + multi_ap=1，由 hostapd 自建 AP_VLAN）；开启＝ztemeshd 自研 nl80211 管理器（回程槽不写这两项，由本进程创建 AP_VLAN 端口）。切换保存后自动重建回程槽。')));
 	wrap.appendChild(ctrl);
 	return wrap;
 }

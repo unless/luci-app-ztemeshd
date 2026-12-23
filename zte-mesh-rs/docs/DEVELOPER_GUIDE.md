@@ -603,9 +603,14 @@ target 列表由控制器显式提供（最多 16 个 {BSSID, opclass, channel}�
 > `phy1-ap1.staN` 的 AP_VLAN 端口。若只写 `wds=1` 而不写 `multi_ap=1`，
 > G1612 会退化成普通 3-address 客户端，hostapd 永远等不到
 > `UNEXPECTED_4ADDR_FRAME` 事件，不会建 AP_VLAN（2026-12-23 实测）。
-> `engine.rs` 的管家线程默认**不再调用** `manage_backhaul_ports()`，
-> 仅当 `ZTEMESH_CUSTOM_4ADDR=1` 时启用下面这套自带实现做 A/B 对比。
-> 启动日志会打印 `4addr backhaul path: system hostapd wds=1`。
+> `engine.rs` 的管家线程按 `main.custom_4addr` 选择实现（LuCI 高级设置里的
+> 「自研 4addr 回程」开关，默认 `0`）：`0` = 系统 hostapd（回程槽写
+> `wds=1` + `multi_ap=1`，不调用 `manage_backhaul_ports()`）；`1` = 自研实现
+> （回程槽不写这两项，管家线程每 2 s 调用 `manage_backhaul_ports()`）。
+> 切换开关后 `slot_matches` 发现 `wds`/`multi_ap` 与目标不符，自动重建回程槽
+> 并 reload，无需重启服务；调试用环境变量 `ZTEMESH_CUSTOM_4ADDR=1` 仍可临时强制。
+> 启动日志会打印 `4addr backhaul path: system hostapd wds=1 + multi_ap=1
+> (main.custom_4addr=0)` 或 `custom nl80211 AP_VLAN manager (main.custom_4addr=1)`。
 >
 > **实测（2026-12-23，`192.168.1.1` + G1612 接 lan4）**：
 > `lan4 down` → G1612 约 10 s 后关联 5G 回程 BSS `CUC-Mesh893B2420`，
@@ -650,7 +655,7 @@ Wi-Fi：`wifi_{24g,5g}_{enabled,ssid,key,hidden,security,beacon_interval,channel
 > 无缝漫游门限（`roam_rssi_*` / 原厂 `RoamRssiLmt24G/5G`）才写入 0x8003 的 ZTE 子 TLV `4a`。
 > 频段引导仅在 `mlo_enable=1` 时有效（前端禁用并强制 `band_steer=0`，后端下发时也按 `band_steer && mlo_enable` 取有效值）。
 身份：`iface` `al_mac` `controller_model` `controller_serial` `controller_ip` `announce_secs`
-其他：`bridge` `mesh_role` `apply_local` `mesh_compatible` `mlo_enable`
+其他：`bridge` `mesh_role` `apply_local` `custom_4addr` `mesh_compatible` `mlo_enable`
 `wifi_dual_band_sync` `wifi_5g_suffix`
 
 ### 列表段

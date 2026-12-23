@@ -38,9 +38,11 @@ include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
 define Package/$(PKG_NAME)
   SECTION:=net
   CATEGORY:=Network
-  SUBMENU:=PON
+  SUBMENU:=Mesh
   TITLE:=Native Rust IEEE 1905.1 / Multi-AP controller (source build)
-  DEPENDS:=$(RUST_ARCH_DEPENDS)
+  # +iw: localwifi reads AP interface limits (`iw list`) and live SSIDs (`iw dev`).
+  # +ip-bridge: hosts reads the bridge FDB via `bridge fdb show` (brctl is only a fallback).
+  DEPENDS:=$(RUST_ARCH_DEPENDS) +iw +ip-bridge
   URL:=https://github.com/unless/ztemesh
 endef
 
