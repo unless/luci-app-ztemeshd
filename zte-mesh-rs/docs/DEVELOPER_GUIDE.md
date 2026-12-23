@@ -595,7 +595,7 @@ target 列表由控制器显式提供（最多 16 个 {BSSID, opclass, channel}�
 
 ### 3.14 4addr 回程端口（`manage_backhaul_ports`）
 
-> **分支 `system-4addr` 起改为优先使用系统 4addr**：`localwifi.rs` 在回程槽
+> **自 `system-4addr` 分支（已合入 `main`，原 main 为 `old1.6`）起改为优先使用系统 4addr**：`localwifi.rs` 在回程槽
 > 写入 UCI `wds=1` **和 `multi_ap=1`**（仅回程槽；前向槽保持清空）。`wds=1`
 > 让 hostapd 配置 `wds_sta=1`，`multi_ap=1` 在回程 BSS 信标里带出 Multi-AP
 > Backhaul BSS IE——ZTE 子节点只有看到这个标记才会以 4-address（WDS）回程

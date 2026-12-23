@@ -7,9 +7,13 @@
 适用于 aarch64（cortex-a53）OpenWrt / ImmortalWrt，需带 LuCI 与 rpcd。
 
 
-> **分支 `system-4addr`（实验）**：4addr 回程改由系统 hostapd 负责——
-> 回程槽写入 UCI `wds=1`，由 hostapd/mac80211 自动创建并桥接 AP_VLAN；
-> 原自带 nl80211 AP_VLAN 管理器默认关闭（`ZTEMESH_CUSTOM_4ADDR=1` 可回退对比）。
+> **当前 `main` 分支（原 `system-4addr`）**：4addr 回程默认由系统 hostapd 负责——
+> 回程槽写入 UCI `wds=1` + `multi_ap=1`，由 hostapd/mac80211 自动创建并桥接 AP_VLAN；
+> LuCI「高级设置」提供「自研 4addr 回程」开关（`main.custom_4addr`，默认 `0`），
+> 开启后改用自带 nl80211 AP_VLAN 管理器（仍可用 `ZTEMESH_CUSTOM_4ADDR=1` 临时强制）。
+> 包位于 `Network -> Mesh`，`DEPENDS` 含 `+iw +ip-bridge`；`apply_local` 接管不再备份
+> 原厂 AP，取消接管仅保留 2.4G/5G 主 Wi-Fi 槽。
+> 原 `main` 分支（v1.6 基线）保留为 `old1.6`。
 >
 
 ## 目录结构
@@ -42,7 +46,7 @@ make package/luci-app-ztemeshd/compile -j13 V=s
 ```
 
 后端版本：v1.1（含 `band_steer_rssi_24g/5g` 持久化与 `band_steer && mlo_enable` 生效条件）。
-前端版本：v1.5（删除 5G 名称后缀、密码框内嵌眼睛按钮、频段引导与漫游左右两列、MLO 门控）。
+前端版本：v1.5（删除 5G 名称后缀、密码框内嵌眼睛按钮、频段引导与漫游左右两列、MLO 门控），另含「自研 4addr 回程」开关与拓扑地址按实际配置/访问地址显示修复。
 
 ## 直接安装预编译包
 
