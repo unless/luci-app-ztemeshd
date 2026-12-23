@@ -665,15 +665,27 @@ function sortedNodes() {
 // master：本机 OpenWrt 为根，邻居全部为子节点。
 // agent/slave：WSC 学到的真主控（controller_mac / is_controller）为根放左面，
 //             本机 OpenWrt 作为一个子节点，其余邻居也是子节点。
+// 当前页面的主机名（仅当地址栏是 IPv4 时采用），用于配置缺失时的兜底；
+// 不再把主控地址写死成 192.168.1.1，否则改过 LAN 网段后拓扑图主控 IP 永远错。
+function pageHostIp() {
+	var h = (typeof location !== 'undefined' && location && location.hostname) || '';
+	return /^\d{1,3}(\.\d{1,3}){3}$/.test(h) ? h : '';
+}
 function topoView() {
 	var s = ST.state || {};
 	var role = String(ST.role || s.role || CFG.main.mesh_role || 'master');
 	var al = String(s.al_mac || '').toLowerCase();
 	var cmac = String(s.controller_mac || '').toLowerCase();
+	// 主控地址：优先后端实际通告的 controller_ip（UCI main.controller_ip），
+	// 只有它为空时才退回当前访问地址（IP 形式）。
+	var ctrlIp = String((CFG.main && CFG.main.controller_ip) || '').trim() || pageHostIp();
+	// agent/slave 模式下「本机」是子节点，地址应取本机访问地址，而不是主控的 IP；
+	// 拿不到时留空（界面回退显示 MAC），绝不借用主控地址。
+	var localIp = pageHostIp() || String((ST.state && ST.state.local_ip) || '').trim();
 	var neighbors = sortedNodes();   // 已排除 isLocal，按名称排序
 	if (role === 'master') {
 		return {
-			root: { mac: al, ip: '192.168.1.1', name: _('本机'), sub: _('主控 Master'),
+			root: { mac: al, ip: ctrlIp, name: _('本机'), sub: _('主控 Master'),
 				online: !!ST.running, clients: s.hosts_local || [], isLocal: true },
 			children: neighbors
 		};
@@ -689,7 +701,7 @@ function topoView() {
 	// 到主控的回程链路与主控节点记录的同一物理段，沿用其接入方式，
 	// 避免本机子节点显示灰色“链路”而看不到有线/无线。
 	children.push({
-		mac: al, ip: '192.168.1.1', name: _('本机'), model: _('本机'),
+		mac: al, ip: localIp, name: _('本机'), model: _('本机'),
 		online: !!ST.running,
 		link_type: rootNode ? (rootNode.link_type || '') : '',
 		clients: s.hosts_local || [], isLocal: true
