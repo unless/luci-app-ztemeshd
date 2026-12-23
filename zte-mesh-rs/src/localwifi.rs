@@ -18,12 +18,12 @@
 //!
 //! **Mesh has priority over the box's own APs.**  A radio only allows a few AP
 //! interfaces (`#{ AP } <= N` in `iw list`), and the four mesh positions must
-//! win that budget.  So the first time we take over, the box's own AP sections
-//! (`default_radio0`, `wifinet2`, ...) are copied to
-//! `/etc/zte-mesh/local-ap-backup.json` and then removed, freeing every AP slot
-//! for the mesh layout.  `apply_local=0` restores them verbatim and drops our
-//! slots again, so turning the feature off really puts the box back the way it
-//! was.
+//! win that budget.  So taking over drops the box's own AP sections
+//! (`default_radio0`, `wifinet2`, ...) to free every AP slot for the mesh
+//! layout.  No backup copy is written: turning takeover off does NOT restore
+//! the old own SSIDs.  It only keeps the 2.4G and 5G main Wi-Fi slots (slot 0,
+//! the mesh main SSID) on air and removes the spare/guest/backhaul slots.
+//! A box that never took over has no `ztelocal_*` sections and is left alone.
 //!
 //! **Rebuild, don't patch.**  As soon as the profile differs from what UCI
 //! holds (typically the user edited the mesh SSID), every slot we own is
@@ -53,9 +53,10 @@ const PREFIX: &str = "ztelocal_";
 const BANDS: [&str; 2] = ["24g", "5g"];
 /// Sections a previous single-AP build injected and that break hostapd.
 const LEGACY: [&str; 2] = ["zte_mesh_local", "zte_mesh_local5"];
-const BACKUP: &str = "/run/ztemeshd/local-wifi.bak";
-/// Where the box's own AP sections are parked while mesh owns the radios.
-const AP_BACKUP: &str = "/etc/zte-mesh/local-ap-backup.json";
+/// Legacy takeover backups from older builds.  They are never read back any
+/// more; whenever one is found it is deleted so no stale copy lingers on flash.
+const LEGACY_AP_BACKUP: &str = "/etc/zte-mesh/local-ap-backup.json";
+const LEGACY_BAK: &str = "/run/ztemeshd/local-wifi.bak";
 
 fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     let out = std::process::Command::new(cmd)
@@ -203,31 +204,6 @@ fn on_air_ssids() -> Vec<String> {
         .collect()
 }
 
-/// Remove leftover takeover backup from the single-AP era.
-fn restore_backup(notes: &mut Vec<String>) -> bool {
-    if let Ok(text) = std::fs::read_to_string(BACKUP) {
-        if let Ok(crate::json::Value::Obj(map)) = crate::json::parse(text.trim()) {
-            for (sec, v) in map.iter() {
-                let items = match v {
-                    crate::json::Value::Obj(o) => o,
-                    _ => continue,
-                };
-                for (k, val) in items.iter() {
-                    let val = match val {
-                        crate::json::Value::Str(s) => s.clone(),
-                        other => crate::json::stringify(other),
-                    };
-                    let _ = run("uci", &["set", &format!("wireless.{sec}.{k}={val}")]);
-                }
-                notes.push(format!("{sec}: restored"));
-            }
-            let _ = std::fs::remove_file(BACKUP);
-            return true;
-        }
-    }
-    false
-}
-
 /// The box's own AP interfaces on the radios we manage: every `mode=ap`
 /// section that is not one of our slots.
 fn own_aps(sections: &[(String, String, Vec<(String, String)>)] ) -> Vec<String> {
@@ -242,60 +218,6 @@ fn own_aps(sections: &[(String, String, Vec<(String, String)>)] ) -> Vec<String>
         })
         .map(|s| s.0.clone())
         .collect()
-}
-
-/// Park the box's own AP sections in `AP_BACKUP` (once), so they can be put
-/// back when `apply_local` is turned off.  Returns how many were saved.
-fn backup_own_aps(sections: &[(String, String, Vec<(String, String)>)] ) -> usize {
-    use std::collections::BTreeMap;
-    if std::path::Path::new(AP_BACKUP).exists() {
-        return 0;
-    }
-    let own = own_aps(sections);
-    if own.is_empty() {
-        return 0;
-    }
-    let mut out: BTreeMap<String, crate::json::Value> = BTreeMap::new();
-    for sec in &own {
-        let Some(src) = sections.iter().find(|s| &s.0 == sec) else { continue };
-        let mut opts: BTreeMap<String, crate::json::Value> = BTreeMap::new();
-        for (k, v) in &src.2 {
-            opts.insert(k.clone(), crate::json::Value::Str(v.clone()));
-        }
-        out.insert(sec.clone(), crate::json::Value::Obj(opts));
-    }
-    if let Some(dir) = std::path::Path::new(AP_BACKUP).parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(AP_BACKUP, crate::json::stringify(&crate::json::Value::Obj(out)));
-    own.len()
-}
-
-/// Write the parked own-AP sections back.  Returns how many were restored.
-fn restore_own_aps(notes: &mut Vec<String>) -> usize {
-    let Ok(text) = std::fs::read_to_string(AP_BACKUP) else {
-        return 0;
-    };
-    let Ok(crate::json::Value::Obj(map)) = crate::json::parse(text.trim()) else {
-        return 0;
-    };
-    let mut n = 0;
-    for (sec, v) in map.iter() {
-        let crate::json::Value::Obj(opts) = v else { continue };
-        let _ = run("uci", &["set", &format!("wireless.{sec}=wifi-iface")]);
-        for (k, val) in opts.iter() {
-            let val = match val {
-                crate::json::Value::Str(s) => s.clone(),
-                other => crate::json::stringify(other),
-            };
-            let _ = run("uci", &["set", &format!("wireless.{sec}.{k}={val}")]);
-        }
-        n += 1;
-    }
-    if n > 0 {
-        notes.push(format!("{n} own AP restored from {AP_BACKUP}"));
-    }
-    n
 }
 
 #[derive(Clone)]
@@ -596,9 +518,20 @@ pub fn apply(cfg: &Config) -> Result<String, String> {
     if show.trim().is_empty() {
         return Err("uci show wireless returned no data; refusing to touch local APs".into());
     }
-    let sections = parse_uci_show(&show);
+    let mut sections = parse_uci_show(&show);
     let mut notes: Vec<String> = Vec::new();
-    let mut touched = restore_backup(&mut notes);
+    let mut touched = false;
+    // Legacy takeover backups are never read back any more; delete stale
+    // copies so they do not sit on flash forever.
+    for stale in [LEGACY_AP_BACKUP, LEGACY_BAK] {
+        if std::path::Path::new(stale).exists() {
+            let _ = std::fs::remove_file(stale);
+            notes.push(format!(
+                "legacy backup {} removed",
+                stale.rsplit('/').next().unwrap_or(stale)
+            ));
+        }
+    }
     for legacy in LEGACY {
         if sections.iter().any(|s| s.0 == legacy) {
             let _ = run("uci", &["-q", "delete", &format!("wireless.{legacy}")]);
@@ -607,57 +540,40 @@ pub fn apply(cfg: &Config) -> Result<String, String> {
         }
     }
 
-    if !m.apply_local {
-        // Reconcile down to zero: every slot we own goes away, and the box's
-        // own APs come back from the backup parked when mesh took over.
-        let mut removed = 0;
-        for s in sections.iter().filter(|s| s.0.starts_with(PREFIX)) {
-            let _ = run("uci", &["-q", "delete", &format!("wireless.{}", s.0)]);
-            removed += 1;
+    let all_plans = slot_plans(cfg);
+    let plans: Vec<SlotPlan> = if m.apply_local {
+        // ---- 1. mesh wins the radios: drop the box's own APs (no backup) ----
+        let own = own_aps(&sections);
+        for sec in &own {
+            let _ = run("uci", &["-q", "delete", &format!("wireless.{sec}")]);
         }
-        if removed > 0 {
-            notes.push(format!("{removed} local slots removed"));
+        if !own.is_empty() {
+            notes.push(format!("own AP {} dropped for mesh priority", own.join("/")));
             touched = true;
         }
-        if restore_own_aps(&mut notes) > 0 {
-            touched = true;
+        // From here on "the config" means: radios + our slots only.
+        sections.retain(|s| !own.contains(&s.0));
+        all_plans
+    } else {
+        // Takeover off: the box's original SSIDs are NOT restored.  Only the
+        // 2.4G and 5G main Wi-Fi slots (slot 0) stay on air; spare/guest/
+        // backhaul slots are dropped.  A box that never had `ztelocal_*`
+        // sections is left completely untouched.
+        if !sections.iter().any(|s| s.0.starts_with(PREFIX)) {
+            if touched {
+                reload_wifi()?;
+                notes.push("wifi reload".into());
+            }
+            return Ok(format!(
+                "local Wi-Fi: {}",
+                if notes.is_empty() { "already up to date".to_string() } else { notes.join(", ") }
+            ));
         }
-        if touched {
-            reload_wifi()?;
-            notes.push("wifi reload".into());
-        }
-        return Ok(format!(
-            "local Wi-Fi: {}",
-            if notes.is_empty() { "already up to date".to_string() } else { notes.join(", ") }
-        ));
-    }
-
-    // ---- 1. mesh wins the radios: park and remove the box's own APs --------
-    let saved = backup_own_aps(&sections);
-    let own = own_aps(&sections);
-    // Never delete the box's own AP sections if we could not park a backup:
-    // otherwise a transient write failure loses the original Wi-Fi config.
-    if !own.is_empty() && saved == 0 && !std::path::Path::new(AP_BACKUP).exists() {
-        return Err(format!("cannot back up own AP sections to {AP_BACKUP}; refusing to remove them"));
-    }
-    for sec in &own {
-        let _ = run("uci", &["-q", "delete", &format!("wireless.{sec}")]);
-    }
-    if !own.is_empty() {
-        notes.push(format!(
-            "own AP {} dropped for mesh priority ({AP_BACKUP}{})",
-            own.join("/"),
-            if saved > 0 { format!(", {saved} saved") } else { String::new() }
-        ));
-        touched = true;
-    }
-    // From here on "the config" means: radios + our slots only.
-    let sections: Vec<(String, String, Vec<(String, String)>)> =
-        sections.into_iter().filter(|s| !own.contains(&s.0)).collect();
+        all_plans.into_iter().filter(|p| p.role == "main").collect()
+    };
 
     // ---- 2. detect radios + build the target layout -------------------------
     let limit = ap_limit();
-    let plans = slot_plans(cfg);
     let before = on_air_ssids();
     let mut target: Vec<Target> = Vec::new();
     let mut budget_off: Vec<String> = Vec::new();
