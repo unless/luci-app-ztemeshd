@@ -1432,14 +1432,15 @@ fn selftest() -> i32 {
         check("local->ZTE slot map", localwifi::zte_slot_of(0) == 0
             && localwifi::zte_slot_of(1) == 2 && localwifi::zte_slot_of(2) == 1
             && localwifi::zte_slot_of(3) == 3);
-        // rtw89_8852ce 5G firmware faults on station associate to ANY BSS
-        // carrying hostapd `multi_ap` (both fronthaul=2 and backhaul=1 were
-        // reproduced).  No role may ever be tagged.
-        check("no BSS carries a multi_ap flag",
+        // Only the hidden backhaul slot is tagged multi_ap=1 (backhaul BSS);
+        // a ZTE child only switches to 4-address backhaul STA mode when the
+        // beacon carries the Multi-AP Backhaul BSS flag.  Fronthaul roles stay
+        // untagged.
+        check("only backhaul BSS carries multi_ap=1",
             localwifi::multi_ap_value("main").is_none()
             && localwifi::multi_ap_value("spare").is_none()
             && localwifi::multi_ap_value("guest").is_none()
-            && localwifi::multi_ap_value("backhaul").is_none());
+            && localwifi::multi_ap_value("backhaul") == Some("1"));
         // 802.11k/v: locally-managed APs enable RRM + BTM + WNM via the UCI
         // keys OpenWrt hostapd.sh understands.  802.11r is deliberately absent.
         let kv = localwifi::kv_opts();

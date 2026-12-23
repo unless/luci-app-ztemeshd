@@ -596,10 +596,27 @@ target 列表由控制器显式提供（最多 16 个 {BSSID, opclass, channel}�
 ### 3.14 4addr 回程端口（`manage_backhaul_ports`）
 
 > **分支 `system-4addr` 起改为优先使用系统 4addr**：`localwifi.rs` 在回程槽
-> 写入 UCI `wds=1`，由 hostapd/mac80211 自动创建并桥接 AP_VLAN；
+> 写入 UCI `wds=1` **和 `multi_ap=1`**（仅回程槽；前向槽保持清空）。`wds=1`
+> 让 hostapd 配置 `wds_sta=1`，`multi_ap=1` 在回程 BSS 信标里带出 Multi-AP
+> Backhaul BSS IE——ZTE 子节点只有看到这个标记才会以 4-address（WDS）回程
+> STA 关联（关联请求携带 Multi-AP IE），hostapd 随之在关联时直接创建并桥接
+> `phy1-ap1.staN` 的 AP_VLAN 端口。若只写 `wds=1` 而不写 `multi_ap=1`，
+> G1612 会退化成普通 3-address 客户端，hostapd 永远等不到
+> `UNEXPECTED_4ADDR_FRAME` 事件，不会建 AP_VLAN（2026-12-23 实测）。
 > `engine.rs` 的管家线程默认**不再调用** `manage_backhaul_ports()`，
 > 仅当 `ZTEMESH_CUSTOM_4ADDR=1` 时启用下面这套自带实现做 A/B 对比。
 > 启动日志会打印 `4addr backhaul path: system hostapd wds=1`。
+>
+> **实测（2026-12-23，`192.168.1.1` + G1612 接 lan4）**：
+> `lan4 down` → G1612 约 10 s 后关联 5G 回程 BSS `CUC-Mesh893B2420`，
+> hostapd 日志 `WDS-STA-INTERFACE-ADDED ifname=phy1-ap1.sta1`，桥端口 8
+> 学习到 `c2:98…`（apcli STA）与 `c8:98…`（AL MAC）；ztemeshd 节点
+> `link_type=wireless / port=phy1-ap1.sta1 / bh_reason=wireless-4addr /
+> joined=true`，`iw dev phy1-ap1.sta1 station dump` 2401.9 Mbit/s，
+> ping 1.5 ms；期间 `WSC M1/M2` 重新在无线链路上完成（源 MAC 回到 AL）。
+> `lan4 up` → 约 3 s 内 `AP-STA-DISCONNECTED` + `WDS-STA-INTERFACE-REMOVED`，
+> 节点回到 `wired / port=lan4`；再次 `lan4 down` 可复现。旧固件上
+> `multi_ap` 触发的 rtw89 固件 SER 在更新后的 wifi 栈/固件上未复现。
 
 以下是自带实现的原理（opt-in 回退时仍适用）：
 hostapd 本该为每个 4addr station 建 AP_VLAN 并桥接，但它起的名字 `<parent>.sta<N>`

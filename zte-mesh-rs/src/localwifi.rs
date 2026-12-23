@@ -40,11 +40,14 @@
 //! **Multi-AP marking (AP side).**  hostapd's `multi_ap` is a bitmap:
 //! `1 = backhaul BSS`, `2 = fronthaul BSS`, `3 = both` (`BACKHAUL_BSS` /
 //! `FRONTHAUL_BSS` in `src/ap/ap_config.h`).  OpenWrt's `ap.uc` passes the UCI
-//! value straight through, so we write `2` on every fronthaul slot (main,
-//! spare, guest) and `1` on the hidden backhaul slot — that is what makes the
-//! 4-address BSS recognisable to a peer backhaul STA.  An open (no-encryption)
-//! backhaul slot cannot be a BH BSS, so it is left untagged and reported
-//! instead of being emitted as a broken one.
+//! value straight through.  Only the hidden backhaul slot is tagged (`1`):
+//! the Multi-AP Backhaul BSS flag in its beacon is what tells a ZTE child that
+//! this BSS is its wireless backhaul target, so the child associates with the
+//! Multi-AP IE and uses 4-address (WDS) frames.  Without the tag the G1612
+//! falls back to a plain 3-address client association and hostapd never builds
+//! the `phyN-apN.staN` AP_VLAN port (measured 2026-12-23 on the updated wifi
+//! stack).  Fronthaul slots stay untagged; `multi_ap=2` is not needed for the
+//! backhaul data path.
 
 use crate::uci::Config;
 use std::time::Duration;
@@ -363,12 +366,12 @@ impl Target {
 /// number used by Bss.slot and by `zte_mesh_acl.bss`.  This mirrors the engine's
 /// ACD class-1/class-2 encoding so the ACL we enforce on our own APs matches
 /// exactly what we tell ZTE child agents over 0x0004.
-/// hostapd per-BSS Multi-AP flag.  Always None on this platform: any BSS
-/// carrying `multi_ap` faults the rtw89_8852ce 5G firmware on station
-/// associate (see the full crash note at the call site).  Kept as a function
-/// so the selftest can lock "no role is ever tagged" against regression.
-pub(crate) fn multi_ap_value(_role: &str) -> Option<&'static str> {
-    None
+/// hostapd per-BSS Multi-AP flag.  Only the hidden backhaul slot carries it
+/// (`1 = backhaul BSS`): the beacon's Multi-AP Backhaul BSS flag makes a ZTE
+/// child associate as a 4-address backhaul STA, which makes hostapd create
+/// and bridge the `.staN` AP_VLAN port.  Fronthaul roles stay untagged.
+pub(crate) fn multi_ap_value(role: &str) -> Option<&'static str> {
+    if role == "backhaul" { Some("1") } else { None }
 }
 
 pub(crate) fn zte_slot_of(local_idx: u8) -> u8 {
@@ -566,8 +569,8 @@ fn slot_matches(sections: &[(String, String, Vec<(String, String)>)], t: &Target
     // Keys this module owns outright must match in both directions.  Subset
     // comparison alone would let a stale `wds=1` survive on a front slot, and
     // hostapd would keep trying to build a 4-address port there.  Only the
-    // backhaul slot carries `wds=1` (system-managed 4addr); front slots must
-    // have it cleared, and `multi_ap` is never set on any slot.
+    // backhaul slot carries `wds=1` and `multi_ap=1` (system-managed 4addr
+    // backhaul BSS); front slots must have both cleared.
     for k in ["wds", "multi_ap"] {
         let want = t.opts.iter().find(|(kk, _)| *kk == k)
             .map(|(_, v)| v.clone()).unwrap_or_default();
@@ -714,6 +717,9 @@ pub fn apply(cfg: &Config) -> Result<String, String> {
             // clears any stale value on rebuild).
             if plan.role == "backhaul" {
                 opts.push(("wds", "1".to_string()));
+                if let Some(v) = multi_ap_value(plan.role) {
+                    opts.push(("multi_ap", v.to_string()));
+                }
             }
             // 802.11k/v: enable RRM (neighbor reports) + BSS transition +
             // WNM on every locally-managed BSS.  Constant across on/off so
@@ -721,30 +727,17 @@ pub fn apply(cfg: &Config) -> Result<String, String> {
             for (k, v) in kv_opts() {
                 opts.push((k, v.to_string()));
             }
-            // hostapd Multi-AP BSS flag: NEVER set it on this platform.
-            //
-            // 2026-12-12 root cause: tagging a local fronthaul BSS with
-            // `multi_ap=2` makes the rtw89_8852ce firmware (5G radio on the
-            // TYFZA1 board) fault the instant a station associates —
-            // `SER catches error: 0x5000`, `FW BADADDR=0x40000000`, firmware
-            // PC pinned at 0x2013ddxx.  Reproduced deterministically: phone
-            // associated at boottime 264.352 s, first SER 264.75 s (0.4 s
-            // later); the backhaul BSS had zero stations, so the 4-address
-            // SET_STATION path was not involved.  The controller's 1905 role
-            // is carried in the encrypted M2 (`00 37 2a 06 01 <role>`), NOT
-            // in hostapd's per-BSS flag, so fronthaul `multi_ap=2` buys us
-            // nothing and only kills the radio.  Front slots are plain APs.
-            //
-            // Second reproduction: backhaul `multi_ap=1` ALONE (all front
-            // slots plain) also faults the radio when a station joins the
-            // plain main BSS — the mere presence of a flagged BSS on the radio
-            // is enough.  So NO slot carries the flag; every BSS is a plain AP.
-            // Nothing is lost: role/backhaul semantics travel in the encrypted
-            // M2 (`00 37 2a 06 01 <role>`) and 0x0004.  On this branch the
-            // 4-address backhaul data path is left to the system: the backhaul
-            // slot sets `wds=1` above so hostapd/mac80211 builds and bridges
-            // the AP_VLAN ports itself.  The hand-written nl80211 manager
-            // (nl80211.rs) stays opt-in only (`ZTEMESH_CUSTOM_4ADDR=1`).
+            // Multi-AP BSS flag: only the hidden backhaul slot is tagged
+            // (multi_ap=1 = backhaul BSS, added above).  Measured 2026-12-23
+            // with the current wifi stack: a G1612 connecting to an untagged
+            // backhaul BSS associated as a plain 3-address client; hostapd
+            // waited for an UNEXPECTED_4ADDR_FRAME event that never came and
+            // never created the AP_VLAN port.  With the tag in the beacon the
+            // child associates with the Multi-AP IE, hostapd creates
+            // `phy1-ap1.sta1` (WDS-STA-INTERFACE-ADDED) and bridges it into
+            // br-lan, and ztemeshd sees `bh_reason=wireless-4addr`.  The old
+            // rtw89_8852ce firmware SER on multi_ap did not reproduce on the
+            // updated driver/firmware.  Fronthaul slots stay untagged.
             // A backhaul slot still needs WPA2 for WSC/4-addr pairing, so an
             // open one is reported here.
             if on && plan.role == "backhaul" && security == "none" {
