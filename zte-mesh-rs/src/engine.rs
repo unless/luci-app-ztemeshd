@@ -1052,12 +1052,6 @@ pub struct Ctrl {
     /// kick calls out to ubus and can block for tens of milliseconds, which is
     /// why it never runs inline in the frame handler.
     pub agent_client_actions: Vec<AgentClientAction>,
-    /// The factory controller does not send 0x8013 to a child whose AL MAC is
-    /// not in its P1905DeviceInfo ZTEDevFlag table (verified on G100S: our
-    /// 0x8008 is ACKed but no CombinedMetrics follows).  A real ZTE child
-    /// enters that phase by sending the 12 vendor queries itself, so we do the
-    /// same once after the first successful M2 instead of waiting forever.
-    pub agent_vendor_queries_sent: bool,
     /// Message ids of the 0x0004 queries we sent after M2.  A master reply
     /// reuses the same mid; class 2 replies can be a bare header (empty ACL),
     /// so mid matching -- not sub-TLV presence -- is the reliable direction
@@ -1216,7 +1210,6 @@ impl Engine {
                 agent_wifi_dirty: false,
                 agent_renew_band: 0,
                 agent_client_actions: Vec::new(),
-                agent_vendor_queries_sent: false,
                 agent_vendor_query_mids: Vec::new(),
                 agent_vendor_reply_done: Vec::new(),
                 last_ban_macs: Vec::new(),
@@ -2654,15 +2647,9 @@ impl Engine {
         }
         // A ZTE child enters the private configuration phase by asking for it.
         // Factories with no ZTEDevFlag row for us never send 0x8013, so start
-        // the 12-query exchange ourselves once, right after M2 has landed.
-        let need_queries = {
-            let c = lock_m(&self.ctrl);
-            !c.agent_vendor_queries_sent
-        };
-        if need_queries {
-            lock_m(&self.ctrl).agent_vendor_queries_sent = true;
-            self.agent_send_vendor_queries(registrar);
-        }
+        // the 12-query exchange ourselves after every M2: the slot on/off
+        // state only travels in these replies, so a Renew must refresh it too.
+        self.agent_send_vendor_queries(registrar);
     }
 
     /// Send the twelve private configuration queries a real ZTE child emits
@@ -2876,7 +2863,8 @@ impl Engine {
                     b.ssid = ssid.clone();
                     b.key = key.clone();
                     b.hidden = b.hidden || *backhaul;
-                    b.enabled = true;
+                    // 不在此启用：主控对已关闭的访客/备用槽位同样下发 M2，
+                    // 真实开关以随后的 class-1 应答为准。
                 }
                 notes.push(format!("slot{slot} ssid={ssid}"));
             }
