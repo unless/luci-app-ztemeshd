@@ -842,7 +842,7 @@ function renderTopologyNarrow(box) {
 	if (rootOpen) {
 		var rh = panelH(rootClients.length);
 		items.push({ type: 'panel', y: y + panelGap, h: rh, x: ROOT_PANEL_X, w: ROOT_PANEL_W,
-			title: view.root.name, clients: rootClients, fromY: y });
+			title: view.root.name, mac: view.root.mac || '', clients: rootClients, fromY: y });
 		y += panelGap + rh;
 	}
 	// 每个节点框之间统一 subGap；面板展开只是插在节点之后，不改变节点间的固定间距。
@@ -856,7 +856,7 @@ function renderTopologyNarrow(box) {
 		if (openIdx === i) {
 			var ph = panelH((n.clients || []).length);
 			items.push({ type: 'panel', y: y + panelGap, h: ph, x: NODE_PANEL_X, w: NODE_PANEL_W,
-				title: nodeName(n), clients: n.clients || [], fromY: y });
+				title: nodeName(n), mac: n.mac || '', clients: n.clients || [], fromY: y });
 			y += panelGap + ph;
 		}
 	});
@@ -924,7 +924,8 @@ function renderTopologyNarrow(box) {
 			var cName = 11, cIp = 122, cMode = 214;
 			var out = '<g class="ztm-tp" transform="translate(' + it.x + ',' + it.y + ')">' +
 				'<rect width="' + pw + '" height="' + it.h + '" rx="9" class="ztm-tp-box"/>' +
-				'<text x="11" y="17" class="ztm-tp-title">' + esc(fitText(it.title, pw - 90)) + ' · ' + _('终端') + ' ' + it.clients.length + '</text>' +
+				'<text x="11" y="17" class="ztm-tp-title">' + esc(fitText(it.title, pw - 160)) + ' · ' + _('终端') + ' ' + it.clients.length + '</text>' +
+				(it.mac ? '<text x="' + (pw - 10) + '" y="17" text-anchor="end" class="ztm-tp-mac">' + esc(String(it.mac).toUpperCase()) + '</text>' : '') +
 				'<text x="' + cName + '" y="32" class="ztm-tp-head">' + _('名称') + '</text>' +
 				'<text x="' + cIp + '" y="32" class="ztm-tp-head">IP</text>' +
 				'<text x="' + (cMode + (pw - cMode - 10)/2) + '" y="32" text-anchor="middle" class="ztm-tp-head">' + _('接入方式') + '</text>';
@@ -979,14 +980,14 @@ function renderTopology(box) {
 	// 主/子终端框统一宽度 270，保持一致。
 	var detailX = 600, detailW = 270, panelRootW = 270;
 	var panelRootX = (rootX + rootW / 2) - panelRootW / 2;
-	var panelOf = function (title, clients, py, w, x) {
+	var panelOf = function (title, mac, clients, py, w, x) {
 		var n = clients.length;
-		return { title: title, clients: clients, py: py, w: w, x: x,
+		return { title: title, mac: mac || '', clients: clients, py: py, w: w, x: x,
 			h: Math.max(58, 60 + Math.max(0, n - 1) * 18) };
 	};
 	var rootOpen = TOPO_OPEN === '__root__';
 	var rootPanel = rootOpen
-		? panelOf(view.root.name, rootClients, rootY + rootH + 18, panelRootW, panelRootX)
+		? panelOf(view.root.name, view.root.mac, rootClients, rootY + rootH + 18, panelRootW, panelRootX)
 		: null;
 	// 子节点按 1905 父子关系排成树：一级直连主控，二级紧跟其父节点正下方。
 	// 统一行距 rowStep，不再出现「第一个间距大、其余小」的不一致。
@@ -1004,7 +1005,7 @@ function renderTopology(box) {
 		var on = tree[openIdx].node;
 		// 所有子节点的终端面板都从第一个子节点面板的左上角展开，
 		// 右侧空间被完整利用；面板 x/y 不随所点击节点的行位置变化。
-		nodePanel = panelOf(nodeName(on), on.clients || [], childY(0) - 12, detailW, detailX);
+		nodePanel = panelOf(nodeName(on), on.mac, on.clients || [], childY(0) - 12, detailW, detailX);
 	}
 	var H = tree.length ? childY(tree.length - 1) + childH + 40 : 220;
 	if (rootPanel) H = Math.max(H, rootPanel.py + rootPanel.h + 30);
@@ -1054,7 +1055,8 @@ function renderTopology(box) {
 		var modeOf = function (c) { return clientModeText(c); };
 		var out = '<g class="ztm-tp" transform="translate(' + p.x + ',' + p.py + ')">' +
 			'<rect width="' + p.w + '" height="' + p.h + '" rx="8" class="ztm-tp-box"/>' +
-			'<text x="10" y="17" class="ztm-tp-title">' + esc(fitText(p.title, p.w - 20)) + ' · ' + _('终端') + ' ' + p.clients.length + '</text>' +
+			'<text x="10" y="17" class="ztm-tp-title">' + esc(fitText(p.title, p.w - 160)) + ' · ' + _('终端') + ' ' + p.clients.length + '</text>' +
+			(p.mac ? '<text x="' + (p.w - 10) + '" y="17" text-anchor="end" class="ztm-tp-mac">' + esc(String(p.mac).toUpperCase()) + '</text>' : '') +
 			'<text x="' + nameX + '" y="34" class="ztm-tp-head">' + _('名称') + '</text>' +
 			'<text x="' + ipX + '" y="34" class="ztm-tp-head">IP</text>' +
 			'<text x="' + (modeX + (p.w - modeX - 10)/2) + '" y="34" text-anchor="middle" class="ztm-tp-head">' + _('接入方式') + '</text>';
@@ -1849,6 +1851,7 @@ function styleText() {
 		'.ztm-line-term{stroke:#7c3aed;stroke-width:1.6;stroke-dasharray:4 3}',
 		'.ztm-tp-box{fill:var(--card-bg,#fff);stroke:#c4b5fd;stroke-width:1.2}',
 		'.ztm-tp-title{fill:#6d28d9;font-size:11px;font-weight:700}',
+		'.ztm-tp-mac{fill:var(--muted-color,#6b7280);font-size:9px;font-family:Consolas,"Liberation Mono","DejaVu Sans Mono","Courier New",monospace}',
 		'.ztm-tp-head{fill:var(--muted-color,#6b7280);font-size:9px}',
 		'.ztm-tp-name,.ztm-tp-ip{fill:var(--fg-color,#1f2937);font-size:10px}',
 		'.ztm-tp-mode{font-size:10px;fill:var(--muted-color,#6b7280)}.ztm-tp-mode.wl{fill:#2563eb}.ztm-tp-mode.wd{fill:#059669}',
