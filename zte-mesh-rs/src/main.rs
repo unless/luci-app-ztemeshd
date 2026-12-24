@@ -1571,6 +1571,162 @@ fn selftest() -> i32 {
             a4.iter().any(|(b, s)| b == &[0x80,0x2d,0x1a,0x70,0x8c,0xf0]
                 && s == &[0x44,0x23,0x7c,0x6c,0x68,0x97]));
     }
+    // ---- 1905 RX hardening / ACD reply / M1 identity / BTM report ----
+    {
+        // Frame::parse_checked: zero Ethernet padding accepted, version 1
+        // accepted, other versions and truncated TLVs rejected.
+        let good = map1905::Frame {
+            dst: crate::rawsock::MCAST_1905, src: [0x02,0x11,0x22,0x33,0x44,0x55],
+            msg_type: map1905::TOPO_QUERY, msg_id: 0x1234, fragment: 0,
+            flags: map1905::FLAG_LAST_FRAGMENT,
+            tlvs: vec![map1905::tlv_al_mac(&[1u8;6]),
+                       map1905::tlv(map1905::T_VENDOR, vec![1,2,3]),
+                       map1905::eom()],
+        };
+        let bytes = good.bytes(false);
+        check("parse_checked accepts valid frame with padding",
+              map1905::Frame::parse_checked(&bytes).map(|f| f.tlvs.len()) == Ok(3));
+        let mut v1 = bytes.clone(); v1[14] = 1;
+        check("parse_checked accepts 1905.1 version 1", map1905::Frame::parse_checked(&v1).is_ok());
+        let mut v2 = bytes.clone(); v2[14] = 2;
+        check("parse_checked rejects unknown version", map1905::Frame::parse_checked(&v2).is_err());
+        let mut bad = vec![0u8; 22];
+        bad[12] = 0x89; bad[13] = 0x3a; bad[16] = 0x00; bad[17] = 0x02; bad[21] = 0x80;
+        bad.extend_from_slice(&[0x0b, 0x00, 0x20, 0x01, 0x02]);
+        check("parse_checked rejects truncated TLV", map1905::Frame::parse_checked(&bad).is_err());
+        // Trailing non-zero garbage after EOM must fail, zero padding must not.
+        let mut extra = bytes.clone(); let n = extra.len();
+        extra[n - 1] = 0x7f;
+        check("parse_checked rejects non-zero trailing garbage",
+              map1905::Frame::parse_checked(&extra).is_err());
+
+        // Multi-TLV vendor reply carries both vendor TLVs + EOM.
+        let rep = map1905::vendor_query_reply_multi(
+            &[0u8;6], &[1u8;6], 7, [0x01, 0, 1],
+            &[vec![(0x0b, vec![0])], vec![(0x0b, vec![1])]]);
+        check("vendor_query_reply_multi keeps all vendor TLVs",
+              rep.get_all(map1905::T_VENDOR).len() == 2
+              && rep.get(map1905::T_EOM).is_some());
+
+        // BTM Report TLV (0x9e) parsing.
+        let mut b = vec![0xaa,0,0,0,0,1, 0xbb,0,0,0,0,2, 0x01];
+        let r13 = map1905::parse_btm_report(&b);
+        check("BTM report 13B parsed", r13.as_ref().map(|r|
+            r.status == 1 && r.target.is_none() && r.sta == [0xbb,0,0,0,0,2]).unwrap_or(false));
+        b.extend_from_slice(&[0xcc,0,0,0,0,3]);
+        let r19 = map1905::parse_btm_report(&b);
+        check("BTM report target BSSID parsed",
+              r19.and_then(|r| r.target) == Some([0xcc,0,0,0,0,3]));
+        check("BTM report short rejected", map1905::parse_btm_report(&b[..12]).is_none());
+
+        // M1 identity / capability attributes.
+        let mut raw = Vec::new();
+        wsc::attr(&mut raw, wsc::A_VERSION, &[0x10]);
+        wsc::scalar(&mut raw, wsc::A_MSG_TYPE, 4, 1);
+        wsc::attr(&mut raw, wsc::A_ENROLLEE_NONCE, &[7u8;16]);
+        wsc::attr(&mut raw, wsc::A_MAC, &[0x02,0,0,0,0,7]);
+        wsc::attr(&mut raw, wsc::A_PUBLIC_KEY, &[0x22u8;192]);
+        wsc::attr(&mut raw, wsc::A_MANUFACTURER, b"ZTE");
+        wsc::attr(&mut raw, wsc::A_MODEL_NAME, b"G1612-C\0\0");
+        wsc::attr(&mut raw, wsc::A_SERIAL, b"SN123");
+        wsc::scalar(&mut raw, wsc::A_AUTH_TYPE_FLAGS, 0x0063, 2);
+        let m1 = wsc::parse_m1(&raw).unwrap();
+        check("M1 extracts manufacturer/model/serial/auth flags",
+              m1.manufacturer == "ZTE" && m1.model == "G1612-C"
+              && m1.serial == "SN123" && m1.auth_flags == 0x0063
+              && m1.has_auth_flags && wsc::peer_has_sae(&m1));
+        wsc::scalar(&mut raw, wsc::A_AUTH_TYPE_FLAGS, 0x0023, 2);
+        let m1_psk = wsc::parse_m1(&raw).unwrap();
+        // Re-encode handled? raw already contains two auth-flag attrs; find_attr
+        // returns the first, so build a fresh one for the PSK-only case.
+        let mut raw2 = Vec::new();
+        wsc::attr(&mut raw2, wsc::A_VERSION, &[0x10]);
+        wsc::scalar(&mut raw2, wsc::A_MSG_TYPE, 4, 1);
+        wsc::attr(&mut raw2, wsc::A_ENROLLEE_NONCE, &[7u8;16]);
+        wsc::attr(&mut raw2, wsc::A_MAC, &[0x02,0,0,0,0,7]);
+        wsc::attr(&mut raw2, wsc::A_PUBLIC_KEY, &[0x22u8;192]);
+        wsc::scalar(&mut raw2, wsc::A_AUTH_TYPE_FLAGS, 0x0023, 2);
+        let m1p = wsc::parse_m1(&raw2).unwrap();
+        let _ = m1_psk;
+        check("M1 auth flag without SAE bit detected", !wsc::peer_has_sae(&m1p));
+    }
+    // Engine-level synthetic checks: fragment reassembly, ACD admission gate
+    // and 0x8015 BTM Report recording.  No socket is opened (sends fail
+    // harmlessly and are ignored where the path is best-effort).
+    {
+        let eng = Engine::new(PathBuf::from("/dev/null"), PathBuf::from("/tmp"), Config::default());
+        let al = eng.al_mac();
+        let peer = [0x02u8, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        // Two-fragment Topology Query (0x0002) with a vendor TLV in each part.
+        let f0 = map1905::Frame {
+            dst: al, src: peer, msg_type: map1905::TOPO_QUERY, msg_id: 0x4242,
+            fragment: 0, flags: 0,
+            tlvs: vec![map1905::tlv_al_mac(&peer),
+                       map1905::tlv(map1905::T_VENDOR, vec![9, 8, 7])],
+        };
+        let f1 = map1905::Frame {
+            dst: al, src: peer, msg_type: map1905::TOPO_QUERY, msg_id: 0x4242,
+            fragment: 1, flags: map1905::FLAG_LAST_FRAGMENT,
+            tlvs: vec![map1905::tlv(map1905::T_VENDOR, vec![6, 5, 4]), map1905::eom()],
+        };
+        eng.feed_frame(f0);
+        eng.feed_frame(f1);
+        {
+            let st = eng.state.read().unwrap();
+            check("fragment reassembly delivers merged CMDU",
+                  st.rx_reassembled == 1 && st.rx_frag_dropped == 0 && st.rx_frames == 1);
+        }
+        // A fragmented message whose last fragment arrives with a gap is
+        // dropped, not delivered.
+        let g0 = map1905::Frame {
+            dst: al, src: peer, msg_type: map1905::TOPO_QUERY, msg_id: 0x4343,
+            fragment: 0, flags: 0, tlvs: vec![map1905::tlv_al_mac(&peer)],
+        };
+        let g2 = map1905::Frame {
+            dst: al, src: peer, msg_type: map1905::TOPO_QUERY, msg_id: 0x4343,
+            fragment: 2, flags: map1905::FLAG_LAST_FRAGMENT,
+            tlvs: vec![map1905::eom()],
+        };
+        eng.feed_frame(g0);
+        eng.feed_frame(g2);
+        {
+            let st = eng.state.read().unwrap();
+            check("fragment gap drops group", st.rx_frag_dropped == 1 && st.rx_reassembled == 1);
+        }
+        // Un-onboarded peer sending a bare 0x0004 ACD query is dropped.
+        let mut v = Vec::new();
+        v.extend_from_slice(&map1905::ZTE_OUI);
+        v.extend_from_slice(&[0x01, 0x00, 0x00]);
+        let q = map1905::Frame {
+            dst: al, src: [0x02, 0x11, 0x22, 0x33, 0x44, 0x99],
+            msg_type: map1905::VENDOR_SPECIFIC, msg_id: 7,
+            fragment: 0, flags: map1905::FLAG_LAST_FRAGMENT,
+            tlvs: vec![map1905::tlv(map1905::T_VENDOR, v), map1905::eom()],
+        };
+        eng.feed_frame(q);
+        {
+            let st = eng.state.read().unwrap();
+            check("ACD query from un-onboarded peer dropped", st.acd_dropped == 1);
+        }
+        // 0x8015 + TLV 0x9e BTM Report recorded with target BSSID.
+        let mut b = vec![0xaa,0,0,0,0,1, 0xbb,0,0,0,0,2, 0x01];
+        b.extend_from_slice(&[0xcc,0,0,0,0,3]);
+        let btm = map1905::Frame {
+            dst: al, src: [0x02,0xaa,0xbb,0xcc,0xdd,0xee],
+            msg_type: map1905::CLIENT_STEERING_BTM_REPORT, msg_id: 8,
+            fragment: 0, flags: map1905::FLAG_LAST_FRAGMENT,
+            tlvs: vec![map1905::tlv(map1905::T_STEERING_BTM_REPORT, b), map1905::eom()],
+        };
+        eng.feed_frame(btm);
+        {
+            let st = eng.state.read().unwrap();
+            check("0x8015 BTM report recorded",
+                  st.btm_reports_rx == 1 && st.btm_reports.len() == 1
+                  && st.btm_reports[0].status == 1
+                  && st.btm_reports[0].target == "cc:00:00:00:00:03"
+                  && st.btm_reports[0].sta == "bb:00:00:00:00:02");
+        }
+    }
     failures
 }
 

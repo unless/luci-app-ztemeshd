@@ -80,6 +80,35 @@ pub struct M1 {
     pub nonce: [u8; 16],
     pub mac: [u8; 6],
     pub public: [u8; 192],
+    /// Peer identity / capability attributes (optional in M1, present on real
+    /// ZTE agents: Manufacturer "ZTE", Model Name "G1612-C", serial, ...).
+    /// Extracted so the node table can show the real model/serial and the M2
+    /// capability flags can follow what the peer actually supports.
+    pub manufacturer: String,
+    pub model: String,
+    pub serial: String,
+    pub device_name: String,
+    pub auth_flags: u16,
+    pub encr_flags: u16,
+    pub has_auth_flags: bool,
+    pub has_encr_flags: bool,
+}
+
+/// WSC text attribute: NUL-padded UTF-8; trim at the first NUL and blanks.
+fn text_attr(data: &[u8], tag: u16) -> String {
+    match find_attr(data, tag) {
+        Some(v) => {
+            let end = v.iter().position(|b| *b == 0).unwrap_or(v.len());
+            String::from_utf8_lossy(&v[..end]).trim().to_string()
+        }
+        None => String::new(),
+    }
+}
+
+fn u16_attr(data: &[u8], tag: u16) -> Option<u16> {
+    let v = find_attr(data, tag)?;
+    if v.len() != 2 { return None; }
+    Some(u16::from_be_bytes([v[0], v[1]]))
 }
 
 pub fn parse_m1(data: &[u8]) -> Result<M1, String> {
@@ -96,7 +125,26 @@ pub fn parse_m1(data: &[u8]) -> Result<M1, String> {
     let mut n = [0u8; 16]; n.copy_from_slice(&nonce);
     let mut m = [0u8; 6]; m.copy_from_slice(&mac);
     let mut p = [0u8; 192]; p.copy_from_slice(&public);
-    Ok(M1 { raw: data.to_vec(), nonce: n, mac: m, public: p })
+    let auth_flags = u16_attr(data, A_AUTH_TYPE_FLAGS);
+    let encr_flags = u16_attr(data, A_ENCR_TYPE_FLAGS);
+    Ok(M1 {
+        raw: data.to_vec(), nonce: n, mac: m, public: p,
+        manufacturer: text_attr(data, A_MANUFACTURER),
+        model: text_attr(data, A_MODEL_NAME),
+        serial: text_attr(data, A_SERIAL),
+        device_name: text_attr(data, A_DEVICE_NAME),
+        auth_flags: auth_flags.unwrap_or(0),
+        encr_flags: encr_flags.unwrap_or(0),
+        has_auth_flags: auth_flags.is_some(),
+        has_encr_flags: encr_flags.is_some(),
+    })
+}
+
+/// Whether the peer advertises WPA3-SAE support in its M1 authentication type
+/// flags (bit 0x0040).  A missing/zero attribute is treated as "supports SAE"
+/// so M2 stays byte-identical to the factory capture for agents that omit it.
+pub fn peer_has_sae(m1: &M1) -> bool {
+    !m1.has_auth_flags || m1.auth_flags == 0 || (m1.auth_flags & 0x0040) != 0
 }
 
 /// Band an agent's M1 declares.  A_RF_BANDS (0x103c) is a bit mask: bit0 =
@@ -127,13 +175,16 @@ pub fn bss_role(profile: &Profile) -> u8 {
 }
 
 impl Profile {
-    fn auth_encr(&self) -> (u32, u32) {
+    /// WSC AuthType / EncrType values for this profile.  Pure SAE and
+    /// SAE-mixed fall back to WPA2-PSK when the peer's M1 does not advertise
+    /// SAE (bit 0x0040); otherwise a SAE-only M2 could never be applied.
+    fn auth_encr(&self, peer_sae: bool) -> (u32, u32) {
         match self.security.as_str() {
             "none" => (0x0001, 0x0001),
             "psk2" => (0x0020, 0x0008),
             "psk-mixed" => (0x0022, 0x000c),
-            "sae" => (0x0040, 0x0008),
-            "sae-mixed" => (0x0060, 0x0008),
+            "sae" => (if peer_sae { 0x0040 } else { 0x0020 }, 0x0008),
+            "sae-mixed" => (if peer_sae { 0x0060 } else { 0x0020 }, 0x0008),
             _ => (0x0020, 0x0008),
         }
     }
@@ -177,7 +228,9 @@ fn build_m2_with_session(m1: &M1, profile: &Profile, controller_mac: &[u8; 6],
     let mut authkey = [0u8; 32]; authkey.copy_from_slice(&keys[..32]);
     let mut keywrap = [0u8; 32]; keywrap.copy_from_slice(&keys[32..64]);
 
-    let (auth, encr) = profile.auth_encr();
+    let peer_sae = peer_has_sae(m1);
+    let (auth, encr) = profile.auth_encr(peer_sae);
+    let auth_flags_m2: u32 = if peer_sae { 0x0063 } else { 0x0023 };
     let mut plain = Vec::new();
     attr(&mut plain, A_SSID, profile.ssid.as_bytes());
     // The factory carries the BSS MAC attribute in every list; it is all zeros,
@@ -218,7 +271,7 @@ fn build_m2_with_session(m1: &M1, profile: &Profile, controller_mac: &[u8; 6],
 
     // The fixed device attribute set the agent walks in order.  The factory
     // controller fills these with its own identity.
-    scalar(&mut m2, A_AUTH_TYPE_FLAGS, 0x0063, 2);
+    scalar(&mut m2, A_AUTH_TYPE_FLAGS, auth_flags_m2, 2);
     scalar(&mut m2, A_ENCR_TYPE_FLAGS, 0x000f, 2);
     scalar(&mut m2, A_CONN_TYPE, 0x01, 1);
     scalar(&mut m2, A_CONFIG_METHODS, 0x01aa, 2);

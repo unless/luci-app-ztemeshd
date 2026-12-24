@@ -290,6 +290,17 @@ pub struct Agent {
     pub ip: String,
     pub model: String,
     pub software: String,
+    /// Peer identity extracted from its WSC M1 (Manufacturer / Model Name /
+    /// Serial Number).  Empty until the agent has sent M1 or a frame carrying
+    /// the same identity.  Lets the node list show the real model ("G1612-C")
+    /// instead of a generic label.
+    pub manufacturer: String,
+    pub serial: String,
+    /// WSC authentication/encryption capability flags advertised in M1.
+    /// `m1_sae` records whether the peer supports WPA3-SAE (bit 0x0040);
+    /// M2 follows this so an old PSK-only child is not handed SAE auth.
+    pub m1_auth_flags: i64,
+    pub m1_sae: bool,
     pub online: bool,
     pub role: String,
     pub hops: i64,
@@ -436,7 +447,42 @@ pub struct State {
     pub actions: Vec<ActionResult>,
     pub sched: SchedState,
     pub firmware: BTreeMap<String, String>,
+    /// RX path diagnostics: malformed 1905 frames rejected by
+    /// `Frame::parse_checked`, fragments reassembled, fragment groups dropped
+    /// (incomplete/timeout/oversized), ACD queries refused by admission gate,
+    /// ACL replies truncated by the agent's declared entry limit.
+    pub rx_bad_frames: u64,
+    pub rx_reassembled: u64,
+    pub rx_frag_dropped: u64,
+    pub acd_dropped: u64,
+    pub acd_acl_truncated: u64,
+    /// Steering BTM Reports received from agents (0x8015 + TLV 0x9e), newest
+    /// last, capped at 32 rows.  Gives a closed loop for weak-signal steering:
+    /// without this receipt a 0x8014 kick was fire-and-forget.
+    pub btm_reports_rx: u64,
+    pub btm_reports: Vec<BtmReportRow>,
     pub epoch: i64,
+}
+
+/// One recorded Steering BTM Report (0x8015).  `status` is the BTM response
+/// status code (0 = accept, 1 = reject); `target` is the suggested target
+/// BSSID when the agent included one (empty string otherwise).
+#[derive(Clone, Debug, Default)]
+pub struct BtmReportRow {
+    pub agent: String,
+    pub bssid: String,
+    pub sta: String,
+    pub status: u8,
+    pub target: String,
+    pub at: i64,
+}
+impl BtmReportRow {
+    pub fn to_json(&self) -> Value {
+        crate::obj! {
+            "agent" => self.agent, "bssid" => self.bssid, "sta" => self.sta,
+            "status" => self.status as i64, "target" => self.target, "at" => self.at
+        }
+    }
 }
 
 impl BssRow {
@@ -468,6 +514,8 @@ impl Agent {
             // `mac` whenever the node switched its backhaul medium.
             "wire_mac" => self.wire_mac,
             "model" => self.model, "software" => self.software,
+            "manufacturer" => self.manufacturer, "serial" => self.serial,
+            "m1_auth_flags" => self.m1_auth_flags, "m1_sae" => self.m1_sae,
             "online" => self.online, "zte" => true,
             "role" => self.role, "hops" => self.hops, "parent" => self.parent,
             "joined" => self.joined, "last_seen" => self.last_seen,
@@ -801,6 +849,13 @@ impl State {
             "renew_sent" => self.renew_sent,
             "vendor_queries" => self.vendor_queries,
             "unacked_control_frames" => self.unacked_control_frames,
+            "rx_bad_frames" => self.rx_bad_frames,
+            "rx_reassembled" => self.rx_reassembled,
+            "rx_frag_dropped" => self.rx_frag_dropped,
+            "acd_dropped" => self.acd_dropped,
+            "acd_acl_truncated" => self.acd_acl_truncated,
+            "btm_reports_rx" => self.btm_reports_rx,
+            "btm_reports" => self.btm_reports.iter().map(|r| r.to_json()).collect::<Vec<Value>>(),
             "last_rx" => self.last_rx, "last_apply" => self.last_apply,
             "config_applied" => self.config_applied, "config_error" => self.config_error,
             "apply_notes" => self.apply_notes,
@@ -870,6 +925,16 @@ pub struct RadioPush {
     pub sent_channel: i64,
 }
 
+/// In-progress 1905 fragment reassembly for one (src, mid, msg_type).
+#[derive(Clone, Debug)]
+pub struct RxAsm {
+    pub started: i64,
+    pub updated: i64,
+    pub bytes: usize,
+    /// fragment id -> TLVs of that fragment (EOM stripped; re-added on merge).
+    pub parts: BTreeMap<u8, Vec<m::Tlv>>,
+}
+
 /// WSC enrollee state for agent mode (the child side of an M1/M2 exchange).
 #[derive(Clone)]
 pub struct AgentEnrollee {
@@ -898,6 +963,12 @@ pub struct Ctrl {
     pub mid: u16,
     pub pending_m1: HashMap<u16, (M1, [u8; 6], [u8; 6])>,
     pub fragments: HashMap<u16, Vec<m::Frame>>,
+    /// Generic 1905 fragment reassembly, keyed by (src AL MAC, msg_id,
+    /// msg_type).  Only messages that arrive fragmented enter this map;
+    /// 0x0009 keeps its dedicated per-message WSC handling.
+    pub rx_asm: HashMap<(String, u16, u16), RxAsm>,
+    /// Last second a malformed-frame warning was logged (rate limit).
+    pub rx_bad_log_at: i64,
     pub last_announce: i64,
     pub last_metrics: i64,
     pub last_config_hash: u64,
@@ -1120,6 +1191,8 @@ impl Engine {
                 mid: 0x3000,
                 pending_m1: HashMap::new(),
                 fragments: HashMap::new(),
+                rx_asm: HashMap::new(),
+                rx_bad_log_at: 0,
                 last_announce: 0,
                 last_metrics: 0,
                 last_config_hash: 0,
@@ -1238,11 +1311,205 @@ impl Engine {
         // Refuse to put a frame on the wire that cannot be expressed: an
         // oversized TLV used to be written with a truncated 16-bit length and
         // the full value, which desynchronises the receiver's TLV stream.
-        let bytes = f.try_bytes(false)?;
-        s.send(&bytes, &f.dst).map_err(|e| e.to_string())?;
-        let mut st = lock_wr(&self.state);
-        st.tx_frames += 1;
+        for t in &f.tlvs {
+            if t.value.len() > 0xffff {
+                return Err(format!(
+                    "TLV 0x{:02x} value is {} bytes, which does not fit the 16-bit length field",
+                    t.kind, t.value.len()));
+            }
+        }
+        // Keep small frames byte-for-byte identical to before.  Only when the
+        // TLV stream exceeds one Ethernet frame do we split it into 1905
+        // fragments (fragment id ascending, last-fragment flag on the final
+        // one, EOM only in the final fragment).  This lets a multi-TLV vendor
+        // ACL reply (up to 4 x ~1KB) actually reach the agent.
+        let body: Vec<&m::Tlv> = f.tlvs.iter().filter(|t| t.kind != m::T_EOM).collect();
+        let body_bytes: usize = body.iter().map(|t| 3 + t.value.len()).sum();
+        if body_bytes <= 1400 {
+            let bytes = f.try_bytes(false)?;
+            s.send(&bytes, &f.dst).map_err(|e| e.to_string())?;
+            let mut st = lock_wr(&self.state);
+            st.tx_frames += 1;
+            return Ok(());
+        }
+        let mut chunks: Vec<Vec<m::Tlv>> = Vec::new();
+        let mut cur: Vec<m::Tlv> = Vec::new();
+        let mut size = 0usize;
+        for t in body {
+            let need = 3 + t.value.len();
+            if !cur.is_empty() && size + need > 1400 {
+                chunks.push(std::mem::take(&mut cur));
+                size = 0;
+            }
+            cur.push(t.clone());
+            size += need;
+        }
+        if !cur.is_empty() { chunks.push(cur); }
+        if chunks.len() > 255 {
+            return Err(format!("frame needs {} fragments (>255)", chunks.len()));
+        }
+        let n = chunks.len();
+        for (i, mut chunk) in chunks.into_iter().enumerate() {
+            let last = i + 1 == n;
+            if last { chunk.push(m::eom()); }
+            let ff = m::Frame {
+                dst: f.dst, src: f.src, msg_type: f.msg_type, msg_id: f.msg_id,
+                fragment: i as u8,
+                flags: if last { f.flags | m::FLAG_LAST_FRAGMENT }
+                       else { f.flags & !m::FLAG_LAST_FRAGMENT },
+                tlvs: chunk,
+            };
+            let bytes = ff.try_bytes(false)?;
+            s.send(&bytes, &f.dst).map_err(|e| e.to_string())?;
+            let mut st = lock_wr(&self.state);
+            st.tx_frames += 1;
+        }
         Ok(())
+    }
+
+    /// Feed one parsed CMDU into the receive path.  0x0009 is deliberately
+    /// passed straight through: the WSC M2 path already collects its own
+    /// multi-frame WSC TLVs per message id (`agent_m2_lists`), and M1 is a
+    /// single frame.  Every other CMDU type goes through generic reassembly.
+    pub fn feed_frame(&self, f: m::Frame) {
+        if f.msg_type == m::AP_AUTOCONF_WSC {
+            self.handle_frame(f);
+            return;
+        }
+        let is_last = f.flags & m::FLAG_LAST_FRAGMENT != 0;
+        if f.fragment == 0 && is_last {
+            self.handle_frame(f);
+            return;
+        }
+        self.reassemble_frame(f);
+    }
+
+    /// Count and (rate-limited) log a malformed 1905 frame.
+    fn note_bad_frame(&self, bytes: &[u8], why: &str) {
+        let total = {
+            let mut st = lock_wr(&self.state);
+            st.rx_bad_frames += 1;
+            st.rx_bad_frames
+        };
+        let now = now_secs();
+        let due = {
+            let mut c = lock_m(&self.ctrl);
+            if now - c.rx_bad_log_at >= 10 {
+                c.rx_bad_log_at = now;
+                true
+            } else { false }
+        };
+        if due {
+            let mut hint = String::new();
+            if bytes.len() >= 12 {
+                let mut s = [0u8; 6];
+                s.copy_from_slice(&bytes[6..12]);
+                hint = format!(" src={}", mac_text(&s));
+            }
+            self.log(format!("rx malformed 1905 frame ({} bytes, total {}){}: {why}",
+                             bytes.len(), total, hint));
+        }
+    }
+
+    /// Buffer one 1905 fragment; when the final fragment arrives with a
+    /// contiguous sequence from 0, merge TLVs in fragment order and deliver
+    /// one `Frame` to `handle_frame`.  Incomplete groups expire after 3 s.
+    fn reassemble_frame(&self, f: m::Frame) {
+        let now = now_secs();
+        let src = mac_text(&f.src);
+        let key = (src.clone(), f.msg_id, f.msg_type);
+        let is_last = f.flags & m::FLAG_LAST_FRAGMENT != 0;
+        let frag = f.fragment;
+        let non_eom: Vec<m::Tlv> = f.tlvs.iter()
+            .filter(|t| t.kind != m::T_EOM).cloned().collect();
+        let flen: usize = non_eom.iter().map(|t| 3 + t.value.len()).sum();
+        let mut dropped = 0u64;
+        let mut warn: Option<String> = None;
+        let mut merged: Option<(m::Frame, usize)> = None;
+
+        {
+            let mut c = lock_m(&self.ctrl);
+            // expire stale partials
+            let stale: Vec<(String, u16, u16)> = c.rx_asm.iter()
+                .filter(|(_, a)| now - a.updated > 3)
+                .map(|(k, _)| k.clone()).collect();
+            for k in stale {
+                c.rx_asm.remove(&k);
+                dropped += 1;
+                if warn.is_none() {
+                    warn = Some(format!("fragment group {} mid=0x{:04x} expired", k.0, k.1));
+                }
+            }
+            if frag != 0 && !c.rx_asm.contains_key(&key) {
+                dropped += 1;
+                warn = Some(format!(
+                    "fragment {} from {src} mid=0x{:04x} has no first fragment (dropped)",
+                    frag, f.msg_id));
+            } else {
+                let mut too_big = false;
+                let mut complete_parts = false;
+                {
+                    let a = c.rx_asm.entry(key.clone()).or_insert_with(|| RxAsm {
+                        started: now, updated: now, bytes: 0, parts: BTreeMap::new(),
+                    });
+                    if let Some(prev) = a.parts.get(&frag) {
+                        let old: usize = prev.iter().map(|t| 3 + t.value.len()).sum();
+                        a.bytes = a.bytes.saturating_sub(old);
+                    }
+                    a.parts.insert(frag, non_eom);
+                    a.bytes = a.bytes.saturating_add(flen);
+                    a.updated = now;
+                    too_big = a.bytes > 65535 || a.parts.len() > 16;
+                    if is_last && !too_big {
+                        complete_parts = (0..=frag).all(|i| a.parts.contains_key(&i));
+                    }
+                }
+                if too_big {
+                    let asm = c.rx_asm.remove(&key).unwrap();
+                    dropped += 1;
+                    warn = Some(format!(
+                        "fragment group {src} mid=0x{:04x} exceeds limits ({} parts, {} bytes)",
+                        f.msg_id, asm.parts.len(), asm.bytes));
+                } else if is_last {
+                    if complete_parts {
+                        let asm = c.rx_asm.remove(&key).unwrap();
+                        let count = asm.parts.len();
+                        let mut tlvs: Vec<m::Tlv> = Vec::new();
+                        for (_, part) in asm.parts { tlvs.extend(part); }
+                        tlvs.push(m::eom());
+                        let n_tlvs = tlvs.len();
+                        let out = m::Frame {
+                            dst: f.dst, src: f.src, msg_type: f.msg_type,
+                            msg_id: f.msg_id, fragment: 0, flags: f.flags, tlvs,
+                        };
+                        merged = Some((out, count.max(n_tlvs)));
+                    } else {
+                        c.rx_asm.remove(&key);
+                        dropped += 1;
+                        warn = Some(format!(
+                            "fragment {frag} from {src} mid=0x{:04x} arrived with a gap (dropped)",
+                            f.msg_id));
+                    }
+                }
+            }
+        }
+
+        if dropped > 0 {
+            let mut st = lock_wr(&self.state);
+            st.rx_frag_dropped += dropped;
+        }
+        if let Some(w) = warn {
+            self.log(format!("rx fragment: {w}"));
+        }
+        if let Some((out, n)) = merged {
+            {
+                let mut st = lock_wr(&self.state);
+                st.rx_reassembled += 1;
+            }
+            self.log(format!("rx reassembled {} from {src} mid=0x{:04x} ({} fragments, {} TLVs)",
+                             m::cmdu_name(out.msg_type), out.msg_id, n, out.tlvs.len()));
+            self.handle_frame(out);
+        }
     }
 
     /// True when the user asked this box to be an agent instead of the mesh
@@ -1835,69 +2102,117 @@ impl Engine {
         if header[0] != 0x01 { return; }
         let band = header[1];
         let class = header[2];
+
+        // Admission gate: answer only peers that actually onboarded (finished a
+        // WSC M1 exchange, reported BSS, or sent vendor queries before).  A pure
+        // sniffer on the LAN must not be able to pull the SSID key/ACL list by
+        // firing a bare 0x0004 query.
+        let raw = mac_text(&f.src);
+        let canon = lock_rd(&self.state).canonical_agent_mac(&raw);
+        let joined = {
+            let st = lock_rd(&self.state);
+            st.agents.iter().any(|a| a.mac.eq_ignore_ascii_case(&canon)
+                && (a.joined || !a.bss.is_empty()))
+        };
+        let admitted = joined || {
+            let prefix = format!("{canon}:");
+            lock_m(&self.ctrl).m2_gate.keys().any(|k| k.starts_with(&prefix))
+        };
+        if !admitted {
+            let total = {
+                let mut st = lock_wr(&self.state);
+                st.acd_dropped += 1;
+                st.acd_dropped
+            };
+            self.log_once(format!("acd-denied:{raw}"),
+                format!("ACD query from un-onboarded peer {raw} dropped (total {total})"));
+            return;
+        }
+
         let subs = m::vendor_subs(&t.value);
         let slot = subs.iter().find(|(k, _)| *k == 0x0b)
             .and_then(|(_, v)| v.first().copied()).unwrap_or(0) as usize;
+        // Optional limits echoed in the query (stock ZTE agent sends them):
+        //   0x1b ACL limit (entries over all bands), 0x1c band count,
+        //   0x1d BSS count on this band.  Missing values keep the stock
+        //   defaults (64 / 2 / 4).  These bound the replies exactly the way
+        //   the agent firmware clamps them, so an oversized ACL list can no
+        //   longer be silently cut off inside its parser.
+        let sub_u32 = |k: u8| -> Option<u32> {
+            subs.iter().find(|(t, _)| *t == k).and_then(|(_, v)| {
+                if v.len() >= 4 {
+                    Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+                } else if v.len() == 1 {
+                    Some(v[0] as u32)
+                } else { None }
+            })
+        };
+        let bss_num = sub_u32(0x1d).map(|v| v.clamp(1, 4) as usize).unwrap_or(4);
+        let acl_limit = sub_u32(0x1b).map(|v| v.clamp(1, 256) as usize).unwrap_or(64);
+        let band_num = sub_u32(0x1c).map(|v| v.clamp(1, 2) as usize).unwrap_or(2);
 
         let cfg = lock_rd(&self.effective).clone();
         let mm = &cfg.main;
-        let mut answer: Vec<(u8, Vec<u8>)> = Vec::new();
+        let mut groups: Vec<Vec<(u8, Vec<u8>)>> = vec![Vec::new()];
+        let mut truncated: Option<(usize, usize)> = None;
+
         match class {
             0 => {
                 let beacon = if band == 1 { mm.wifi_5g_beacon_interval } else { mm.wifi_24g_beacon_interval };
-                answer.push((0x02, vec![0x01]));
-                answer.push((0x07, (beacon.clamp(0, 0xffff) as u32).to_be_bytes().to_vec()));
+                groups[0].push((0x02, vec![0x01]));
+                groups[0].push((0x07, (beacon.clamp(0, 0xffff) as u32).to_be_bytes().to_vec()));
                 // 0x19 is MaxHop (REAL_CHILD.md §"vendor 消息只带
                 // BeaconInterval、MaxHop"), NOT transmit power.  Squeezing a
                 // power step in here once silently limited the child to one
                 // hop, so it stays at the factory value.
-                answer.push((0x19, 2u32.to_be_bytes().to_vec()));
+                groups[0].push((0x19, 2u32.to_be_bytes().to_vec()));
             }
             1 => {
-                let rid = if band == 1 { m::RADIO_5G } else { m::RADIO_24G };
-                let profiles = self.profiles_for_radio(&rid);
-                let p = profiles.iter().find(|p| p.slot as usize == slot);
-                let enabled = p.map(|p| p.enabled).unwrap_or(false);
-                let hidden = p.map(|p| p.hidden).unwrap_or(slot == 3);
-                let band_name = if band == 1 { "5g" } else { "24g" };
-                let policy = if slot == 0 {
-                    if band == 1 { mm.wifi_5g_acl_policy.clone() } else { mm.wifi_24g_acl_policy.clone() }
+                // Out-of-range slot (beyond the BSS count this agent admits to
+                // having, or beyond the 4 factory slots): answer with the bare
+                // echoed header.  The stock client reads that as "controller
+                // does not have this SSID" and leaves the slot as it is; an
+                // explicit enable=0 would switch it off.
+                if slot >= 4 || slot >= bss_num {
+                    groups[0].clear();
                 } else {
-                    cfg.bss.iter().find(|b| b.band == band_name && b.slot as usize == slot)
-                        .map(|b| b.acl_policy.clone()).unwrap_or_default()
-                };
-                // WLANCfg.ACLPolicy: 0 off, 1 ban list, 2 allow list.  An empty
-                // option means "off" -- defaulting to 1 would arm a ban list.
-                let acl: u32 = match policy.as_str() {
-                    "allow" => 2, "ban" => 1, _ => 0,
-                };
-                answer.push((0x0b, vec![slot as u8]));
-                answer.push((0x0c, vec![if enabled { 1 } else { 0 }]));
-                answer.push((0x11, acl.to_be_bytes().to_vec()));
-                answer.push((0x0f, vec![0x00]));
-                answer.push((0x1e, vec![0x00]));
-                answer.push((0x0d, vec![if hidden { 0x01 } else { 0x00 }]));
+                    let rid = if band == 1 { m::RADIO_5G } else { m::RADIO_24G };
+                    let profiles = self.profiles_for_radio(&rid);
+                    let p = profiles.iter().find(|p| p.slot as usize == slot);
+                    let enabled = p.map(|p| p.enabled).unwrap_or(false);
+                    let hidden = p.map(|p| p.hidden).unwrap_or(slot == 3);
+                    let band_name = if band == 1 { "5g" } else { "24g" };
+                    let policy = if slot == 0 {
+                        if band == 1 { mm.wifi_5g_acl_policy.clone() } else { mm.wifi_24g_acl_policy.clone() }
+                    } else {
+                        cfg.bss.iter().find(|b| b.band == band_name && b.slot as usize == slot)
+                            .map(|b| b.acl_policy.clone()).unwrap_or_default()
+                    };
+                    // WLANCfg.ACLPolicy: 0 off, 1 ban list, 2 allow list.  An empty
+                    // option means "off" -- defaulting to 1 would arm a ban list.
+                    let acl: u32 = match policy.as_str() {
+                        "allow" => 2, "ban" => 1, _ => 0,
+                    };
+                    groups[0].push((0x0b, vec![slot as u8]));
+                    groups[0].push((0x0c, vec![if enabled { 1 } else { 0 }]));
+                    groups[0].push((0x11, acl.to_be_bytes().to_vec()));
+                    groups[0].push((0x0f, vec![0x00]));
+                    groups[0].push((0x1e, vec![0x00]));
+                    groups[0].push((0x0d, vec![if hidden { 0x01 } else { 0x00 }]));
+                }
             }
             2 => {
                 let want = if band == 1 { "5g" } else { "24g" };
-                // 0x14 is the BAND-LOCAL interface index.  The query header
-                // already carries `01 <band> 02`, so the child maps iface 0/1/2
-                // onto WLAN1/2/3 (2.4G) or WLAN5/6/7 (5G).  Sending 4/5/6 for
-                // the 5G band is out of range and silently dropped by ZTE
-                // firmware -- that is why the 5G rows never landed.  Confirmed
-                // against the factory controller: its 5G reply uses iface 0 and
-                // the child writes it to WLAN5 (5G primary) and actually bans.
                 let name_base = if band == 1 { 4u8 } else { 0u8 };
-                for rule in cfg.acl.iter() {
+                // Per-band cap from the agent's own declared limit (stock
+                // firmware default: 64 entries shared across both bands = 32
+                // per band).  Extra entries are dropped with a warning instead
+                // of shipping a reply the agent will truncate arbitrarily.
+                let cap = (acl_limit / band_num.max(1)).min(32);
+                let mut emitted = 0usize;
+                'rules: for rule in cfg.acl.iter() {
                     if !rule.band.is_empty() && rule.band != want { continue; }
                     let mac = match parse_mac(&rule.mac) { Some(m) => m, None => continue };
-                    // Blacklist scope = main + guest + spare on this band.
-                    // Slot 3 is the backhaul BSS and must never be blocked:
-                    // banning it on a wireless child cuts that child's own
-                    // uplink and takes the mesh down with it.  The comment
-                    // already said so, but the code clamped to 3 instead of
-                    // excluding it -- and the LuCI dropdown really does offer
-                    // "回程" as a target, so this was reachable from the UI.
                     let wanted = rule.bss.parse::<u8>().unwrap_or(0);
                     let slots: Vec<u8> = if rule.all_bss {
                         (0..=2).collect()
@@ -1912,28 +2227,55 @@ impl Engine {
                         vec![wanted]
                     };
                     for slot in slots {
+                        if emitted >= cap {
+                            truncated = Some((emitted, cap));
+                            break 'rules;
+                        }
                         let iface = slot; // band-local 0/1/2 for BOTH bands
-                        let pol: u32 = 1; // ban list entry
-                        // Name: keep an absolute id so two rules or two bands
-                        // cannot collide when a user reuses the same rule name.
-                        // The firmware does not interpret this value (the
-                        // factory controller simply uses the MAC as the name).
                         let name = format!("{}_{}", rule.name, name_base + slot);
-                        answer.push((0x14, vec![iface]));
-                        answer.push((0x11, pol.to_be_bytes().to_vec()));
-                        answer.push((0x15, name.as_bytes().to_vec()));
-                        answer.push((0x16, mac.to_vec()));
+                        let entry: Vec<(u8, Vec<u8>)> = vec![
+                            (0x14, vec![iface]),
+                            (0x11, 1u32.to_be_bytes().to_vec()),
+                            (0x15, name.into_bytes()),
+                            (0x16, mac.to_vec()),
+                        ];
+                        let elen: usize = entry.iter().map(|(_, v)| 3 + v.len()).sum();
+                        let cur_len: usize = groups.last().unwrap().iter()
+                            .map(|(_, v)| 3 + v.len()).sum();
+                        // Keep each vendor TLV under the 0x3CA fill limit the
+                        // stock agent accepts, and at most 4 vendor TLVs per
+                        // CMDU.  Additional chunks are sent as further TLVs in
+                        // the same reply (send_frame fragments if needed).
+                        if !groups.last().unwrap().is_empty() && cur_len + elen > 0x3ca {
+                            if groups.len() >= 4 {
+                                truncated = Some((emitted, cap));
+                                break 'rules;
+                            }
+                            groups.push(Vec::new());
+                        }
+                        groups.last_mut().unwrap().extend(entry);
+                        emitted += 1;
                     }
                 }
             }
             _ => {}
         }
-        let r = m::vendor_query_reply(&f.src, al, f.msg_id, header, &answer);
+        if let Some((sent, cap)) = truncated {
+            {
+                let mut st = lock_wr(&self.state);
+                st.acd_acl_truncated += 1;
+            }
+            self.log_once(format!("acd-acl-trunc:{raw}"),
+                format!("ACD ACL reply for {raw} band={band}: {sent}/{cap} entries fit the agent limit; \
+                         remaining rules are not sent"));
+        }
+        let r = m::vendor_query_reply_multi(&f.src, al, f.msg_id, header, &groups);
         if let Err(e) = self.send_frame(&r) {
             self.log(format!("WARN vendor query reply: {e}"));
         } else {
-            self.log(format!("ZTE vendor query band={band} class={class} slot={slot} -> 0x0004 ({} sub-TLVs)",
-                             answer.len()));
+            let subs_n: usize = groups.iter().map(|g| g.len()).sum();
+            self.log(format!("ZTE vendor query band={band} class={class} slot={slot} -> 0x0004 ({} TLV(s), {} sub-TLVs)",
+                             groups.len(), subs_n));
         }
     }
 
@@ -1955,6 +2297,23 @@ impl Engine {
         drop(cfg);
         let profiles = self.profiles_for_radio(&radio);
         let mac = mac_text(&f.src);
+        // Record who the peer says it is (M1 Manufacturer / Model Name /
+        // Serial + auth capability flags).  The node table then shows the
+        // real model ("G1612-C") and M2 adapts to the peer's SAE support.
+        let peer_sae = wsc::peer_has_sae(&m1);
+        {
+            let mut st = lock_wr(&self.state);
+            if let Some(a) = st.agents.iter_mut().find(|a| a.mac == mac) {
+                if !m1.manufacturer.is_empty() { a.manufacturer = m1.manufacturer.clone(); }
+                if !m1.model.is_empty() { a.model = m1.model.clone(); }
+                if !m1.serial.is_empty() { a.serial = m1.serial.clone(); }
+                a.m1_auth_flags = m1.auth_flags as i64;
+                a.m1_sae = peer_sae;
+            }
+        }
+        self.log(format!(
+            "WSC M1 identity from {mac}: manufacturer=\"{}\" model=\"{}\" serial=\"{}\" auth=0x{:04x} sae={}",
+            m1.manufacturer, m1.model, m1.serial, m1.auth_flags, peer_sae));
         // One entry per (agent, radio): both bands run WSC concurrently and
         // share the agent MAC, so a MAC-only key would let the 2.4G and 5G
         // fingerprints overwrite each other and never match again.
@@ -2900,7 +3259,8 @@ impl Engine {
                 }
             }
             m::TOPO_NOTIFICATION | m::ACK | m::TOPO_RESPONSE
-            | m::AP_METRICS_RESP | m::CHAN_SEL_RESP | m::OPER_CHAN_REPORT => {}
+            | m::AP_METRICS_RESP | m::CHAN_SEL_RESP | m::OPER_CHAN_REPORT
+            | m::CLIENT_STEERING_BTM_REPORT => {}
             other => {
                 self.log(format!("agent rx {} from {}", m::cmdu_name(other), src));
             }
@@ -3247,6 +3607,51 @@ impl Engine {
                 drop(st);
                 self.recompute_topology();
             }
+            m::CLIENT_STEERING_BTM_REPORT => {
+                // 0x8015 + TLV 0x9e: agent reports the outcome of a BTM steering
+                // attempt.  Record the last 32 receipts so weak-signal steering
+                // is no longer fire-and-forget; ACK the unicast frame.
+                let mut parsed = Vec::new();
+                for t in f.get_all(m::T_STEERING_BTM_REPORT) {
+                    if let Some(r) = m::parse_btm_report(&t.value) { parsed.push(r); }
+                }
+                if parsed.is_empty() {
+                    {
+                        let mut st = lock_wr(&self.state);
+                        st.rx_bad_frames += 1;
+                    }
+                    self.log_once(format!("btm-bad:{src}"),
+                        format!("0x8015 from {src} has no decodable 0x9e TLV"));
+                } else {
+                    let now = now_secs();
+                    let n = parsed.len();
+                    let summary: Vec<String> = parsed.iter().map(|r|
+                        format!("{} status={} target={}", mac_text(&r.sta), r.status,
+                                r.target.map(|t| mac_text(&t)).unwrap_or_else(|| "-".into()))
+                    ).collect();
+                    {
+                        let mut st = lock_wr(&self.state);
+                        st.btm_reports_rx += n as u64;
+                        for r in parsed {
+                            st.btm_reports.push(BtmReportRow {
+                                agent: src.to_string(),
+                                bssid: mac_text(&r.bssid),
+                                sta: mac_text(&r.sta),
+                                status: r.status,
+                                target: r.target.map(|t| mac_text(&t)).unwrap_or_default(),
+                                at: now,
+                            });
+                        }
+                        if st.btm_reports.len() > 32 {
+                            let cut = st.btm_reports.len() - 32;
+                            st.btm_reports.drain(0..cut);
+                        }
+                    }
+                    self.log(format!("BTM Report from {src}: {} ({})", n, summary.join("; ")));
+                }
+                let r = m::ack(&f.src, &al, f.msg_id);
+                let _ = self.send_frame(&r);
+            }
             m::HIGHER_LAYER_RESPONSE => {
                 // Some agents put an interface address here with a type byte in
                 // front; anything that does not look like a LAN IPv4 is ignored
@@ -3454,7 +3859,10 @@ impl Engine {
             match sock {
                 Some(s) => match s.recv() {
                     Ok(Some(bytes)) => {
-                        if let Some(f) = m::Frame::parse(&bytes) { self.handle_frame(f); }
+                        match m::Frame::parse_checked(&bytes) {
+                            Ok(f) => self.feed_frame(f),
+                            Err(e) => self.note_bad_frame(&bytes, &e),
+                        }
                     }
                     // Timeout expiry and EINTR both land here; neither is an
                     // error, so retry immediately without logging or sleeping.
@@ -4791,11 +5199,39 @@ impl Engine {
     /// Read-only, no extra traffic; the agents already bridge their stations in.
     pub fn scan_hosts(&self) {
         let iface = lock_rd(&self.effective).main.scan_bridge();
+        // Complete mesh-infrastructure MAC set: local AP BSSIDs (nl80211 live
+        // view, not only the cached rows), the scan bridge MAC and every
+        // wiphy MAC.  These are mesh infrastructure, never terminals, so they
+        // must not appear as phantom hosts even if the FDB briefly learns one
+        // of them on a LAN port.
+        let local_macs: Vec<String> = {
+            let mut v = Vec::new();
+            for b in crate::nl80211::ap_bss_list() {
+                v.push(mac_text(&b.mac));
+            }
+            if let Ok(addr) = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")) {
+                let a = addr.trim().to_ascii_lowercase();
+                if !a.is_empty() { v.push(a); }
+            }
+            if let Ok(dir) = std::fs::read_dir("/sys/class/ieee80211") {
+                for phy in dir.flatten() {
+                    if let Ok(addr) = std::fs::read_to_string(phy.path().join("macaddress")) {
+                        let a = addr.trim().to_ascii_lowercase();
+                        if !a.is_empty() { v.push(a); }
+                    }
+                }
+            }
+            v
+        };
         let (nodes, exclude, known, mac_aliases) = {
             let st = lock_rd(&self.state);
             let mut nodes = Vec::new();
             let mut exclude = Vec::new();
             let mut mac_aliases: HashMap<String, String> = HashMap::new();
+            exclude.extend(local_macs.iter().cloned());
+            for m in [&st.al_mac, &st.controller_mac] {
+                if !m.is_empty() { exclude.push(m.clone()); }
+            }
             for a in &st.agents {
                 nodes.push(a.mac.clone());
                 exclude.push(a.mac.clone());

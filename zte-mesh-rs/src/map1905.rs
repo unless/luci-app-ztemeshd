@@ -42,6 +42,9 @@ pub const AP_METRICS_QUERY: u16 = 0x800b;
 pub const AP_METRICS_RESP: u16 = 0x800c;
 pub const COMBINED_METRICS: u16 = 0x8013;
 pub const CLIENT_STEERING_REQ: u16 = 0x8014;
+/// Client Steering BTM Report (agent -> controller): carries TLV 0x9e with the
+/// outcome of a BTM steering attempt (source BSSID, STA MAC, status, target).
+pub const CLIENT_STEERING_BTM_REPORT: u16 = 0x8015;
 pub const CLIENT_ASSOC_CONTROL_REQ: u16 = 0x8016;
 pub const TUNNELED: u16 = 0x8026;
 
@@ -97,6 +100,9 @@ pub const T_STA_MAC_TYPE: u8 = 0x95;
 pub const T_ASSOC_STA_LINK: u8 = 0x96;
 pub const T_STEERING_REQ: u8 = 0x9b;
 pub const T_ASSOC_CONTROL: u8 = 0x9d;
+/// Steering BTM Report TLV (Multi-AP 17.2.33):
+///   BSSID[6] STA MAC[6] status(1) [target BSSID[6]]
+pub const T_STEERING_BTM_REPORT: u8 = 0x9e;
 pub const T_AP_CAPABILITY: u8 = 0xa1;
 pub const T_MULTIAP_PROFILE: u8 = 0xb3;
 pub const T_DEVICE_INVENTORY: u8 = 0xd4;
@@ -200,6 +206,7 @@ pub fn cmdu_name(t: u16) -> &'static str {
         AP_METRICS_RESP => "APMetricsResponse",
         COMBINED_METRICS => "CombinedInfraMetrics",
         CLIENT_STEERING_REQ => "ClientSteeringRequest",
+        CLIENT_STEERING_BTM_REPORT => "ClientSteeringBtmReport",
         CLIENT_ASSOC_CONTROL_REQ => "ClientAssocControlRequest",
         TUNNELED => "Tunneled",
         _ => "Unknown",
@@ -227,8 +234,28 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn parse(bytes: &[u8]) -> Option<Frame> {
-        if bytes.len() < 22 || bytes[12..14] != ETHER_1905 || bytes[14] != 0 { return None; }
+    /// Parse one 1905 CMDU frame, rejecting malformed input with a reason.
+    ///
+    /// Rules:
+    ///  * Ethernet II + ethertype 0x893a + 8-byte CMDU header minimum;
+    ///  * MessageVersion 0 (ZTE) or 1 (standard 1905.1) accepted; other
+    ///    versions rejected.  The old parser silently dropped version 1;
+    ///  * every TLV must declare a length that fits inside the frame.  A TLV
+    ///    running past the buffer is a malformed frame, not "end of TLVs" --
+    ///    the old parser silently kept the partial prefix;
+    ///  * bytes after End-Of-Message must be zero Ethernet padding (frames
+    ///    shorter than 60 bytes are padded on the wire).  Any other trailing
+    ///    bytes mean the TLV stream desynchronised.
+    pub fn parse_checked(bytes: &[u8]) -> Result<Frame, String> {
+        if bytes.len() < 22 {
+            return Err(format!("short frame ({} bytes, need >= 22)", bytes.len()));
+        }
+        if bytes[12..14] != ETHER_1905 {
+            return Err(format!("unexpected ethertype {:02x}{:02x}", bytes[12], bytes[13]));
+        }
+        if bytes[14] > 1 {
+            return Err(format!("unsupported 1905 message version {}", bytes[14]));
+        }
         let mut dst = [0u8; 6];
         let mut src = [0u8; 6];
         dst.copy_from_slice(&bytes[0..6]);
@@ -243,16 +270,35 @@ impl Frame {
             tlvs: Vec::new(),
         };
         let mut at = 22;
-        while at + 3 <= bytes.len() {
+        while at < bytes.len() {
+            if at + 3 > bytes.len() {
+                // Ethernet padding after a message that omitted EOM.
+                if bytes[at..].iter().all(|b| *b == 0) { break; }
+                return Err(format!("truncated TLV header at offset {at}"));
+            }
             let kind = bytes[at];
             let len = u16::from_be_bytes([bytes[at + 1], bytes[at + 2]]) as usize;
             at += 3;
-            if at + len > bytes.len() { break; }
+            if at + len > bytes.len() {
+                return Err(format!(
+                    "TLV 0x{kind:02x} length {len} overruns frame at offset {}", at - 3));
+            }
             f.tlvs.push(tlv(kind, bytes[at..at + len].to_vec()));
             at += len;
             if kind == T_EOM { break; }
         }
-        Some(f)
+        if at < bytes.len() && bytes[at..].iter().any(|b| *b != 0) {
+            return Err(format!(
+                "{} trailing non-zero byte(s) after EOM", bytes.len() - at));
+        }
+        Ok(f)
+    }
+
+    /// Lenient compatibility wrapper for callers/tests that only need
+    /// "parsed or not".  New RX paths should use `parse_checked` so malformed
+    /// frames can be counted and logged instead of vanishing silently.
+    pub fn parse(bytes: &[u8]) -> Option<Frame> {
+        Self::parse_checked(bytes).ok()
     }
 
     /// Serialise, refusing to build a frame that cannot be expressed on the
@@ -960,9 +1006,47 @@ pub fn autoconfig_renew_to(dst: &[u8; 6], src: &[u8; 6], mid: u16, band: u8) -> 
 /// `header` is the three bytes following the OUI, e.g. [0x01, band, class].
 pub fn vendor_query_reply(dst: &[u8; 6], src: &[u8; 6], mid: u16,
                           header: [u8; 3], subs: &[(u8, Vec<u8>)]) -> Frame {
-    base(*dst, *src, VENDOR_SPECIFIC, mid, vec![
-        tlv_vendor_zte(header, subs), eom(),
-    ])
+    vendor_query_reply_multi(dst, src, mid, header, &[subs.to_vec()])
+}
+
+/// Same as `vendor_query_reply` but carries several vendor TLVs in one CMDU.
+/// The ZTE stock client reads at most four vendor TLVs per reply (an ACL list
+/// too long for one TLV is continued in the next); `send_frame` fragments the
+/// frame if the combined TLV bytes exceed one Ethernet frame.
+pub fn vendor_query_reply_multi(dst: &[u8; 6], src: &[u8; 6], mid: u16,
+                                header: [u8; 3], groups: &[Vec<(u8, Vec<u8>)>]) -> Frame {
+    let mut tlvs: Vec<Tlv> = groups.iter()
+        .map(|subs| tlv_vendor_zte(header, subs))
+        .collect();
+    if tlvs.is_empty() { tlvs.push(tlv_vendor_zte(header, &[])); }
+    tlvs.push(eom());
+    base(*dst, *src, VENDOR_SPECIFIC, mid, tlvs)
+}
+
+/// Parsed Steering BTM Report TLV (0x9e).
+#[derive(Clone, Debug)]
+pub struct BtmReport {
+    pub bssid: [u8; 6],
+    pub sta: [u8; 6],
+    pub status: u8,
+    pub target: Option<[u8; 6]>,
+}
+
+/// Decode TLV 0x9e: BSSID[6] STA[6] status(1) [target BSSID[6]].
+/// Returns None when the TLV is shorter than the 13 mandatory bytes.
+pub fn parse_btm_report(v: &[u8]) -> Option<BtmReport> {
+    if v.len() < 13 { return None; }
+    let mut bssid = [0u8; 6];
+    let mut sta = [0u8; 6];
+    bssid.copy_from_slice(&v[0..6]);
+    sta.copy_from_slice(&v[6..12]);
+    let mut target = None;
+    if v.len() >= 19 && v[13..19].iter().any(|b| *b != 0) {
+        let mut t = [0u8; 6];
+        t.copy_from_slice(&v[13..19]);
+        target = Some(t);
+    }
+    Some(BtmReport { bssid, sta, status: v[12], target })
 }
 
 /// One BSS entry of the factory's Combined Infrastructure Metrics CMDU
