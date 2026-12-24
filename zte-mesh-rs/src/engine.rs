@@ -1052,12 +1052,6 @@ pub struct Ctrl {
     /// kick calls out to ubus and can block for tens of milliseconds, which is
     /// why it never runs inline in the frame handler.
     pub agent_client_actions: Vec<AgentClientAction>,
-    /// The factory controller does not send 0x8013 to a child whose AL MAC is
-    /// not in its P1905DeviceInfo ZTEDevFlag table (verified on G100S: our
-    /// 0x8008 is ACKed but no CombinedMetrics follows).  A real ZTE child
-    /// enters that phase by sending the 12 vendor queries itself, so we do the
-    /// same once after the first successful M2 instead of waiting forever.
-    pub agent_vendor_queries_sent: bool,
     /// Message ids of the 0x0004 queries we sent after M2.  A master reply
     /// reuses the same mid; class 2 replies can be a bare header (empty ACL),
     /// so mid matching -- not sub-TLV presence -- is the reliable direction
@@ -1216,7 +1210,6 @@ impl Engine {
                 agent_wifi_dirty: false,
                 agent_renew_band: 0,
                 agent_client_actions: Vec::new(),
-                agent_vendor_queries_sent: false,
                 agent_vendor_query_mids: Vec::new(),
                 agent_vendor_reply_done: Vec::new(),
                 last_ban_macs: Vec::new(),
@@ -2654,15 +2647,9 @@ impl Engine {
         }
         // A ZTE child enters the private configuration phase by asking for it.
         // Factories with no ZTEDevFlag row for us never send 0x8013, so start
-        // the 12-query exchange ourselves once, right after M2 has landed.
-        let need_queries = {
-            let c = lock_m(&self.ctrl);
-            !c.agent_vendor_queries_sent
-        };
-        if need_queries {
-            lock_m(&self.ctrl).agent_vendor_queries_sent = true;
-            self.agent_send_vendor_queries(registrar);
-        }
+        // the 12-query exchange ourselves after every M2: the slot on/off
+        // state only travels in these replies, so a Renew must refresh it too.
+        self.agent_send_vendor_queries(registrar);
     }
 
     /// Send the twelve private configuration queries a real ZTE child emits
@@ -2876,7 +2863,8 @@ impl Engine {
                     b.ssid = ssid.clone();
                     b.key = key.clone();
                     b.hidden = b.hidden || *backhaul;
-                    b.enabled = true;
+                    // 不在此启用：主控对已关闭的访客/备用槽位同样下发 M2，
+                    // 真实开关以随后的 class-1 应答为准。
                 }
                 notes.push(format!("slot{slot} ssid={ssid}"));
             }
@@ -3010,6 +2998,9 @@ impl Engine {
         let last_notify = lock_m(&self.ctrl).agent_last_notify;
         if last_notify == 0 || now - last_notify >= 15 {
             let al = self.al_mac();
+            // 主控凭 0x0000 建立与我们的邻居关系，只发 0x0001 不够。
+            let d = m::topology_discovery_agent(&al, self.next_mid());
+            if let Err(e) = self.send_frame(&d) { self.log(format!("agent topo discovery: {e}")); }
             let mid = self.next_mid();
             let r = m::topology_notification(&al, mid);
             match self.send_frame(&r) {
@@ -3040,6 +3031,16 @@ impl Engine {
         self.agent_start_search(next_band);
     }
 
+    /// 链路上的 1905 邻居：Discovery 不会被中继，所以近 3 分钟内直接收到过其
+    /// Discovery 的节点就是邻居（原厂发送间隔 60 秒）。
+    fn agent_neighbors(&self) -> Vec<[u8; 6]> {
+        let now = now_secs();
+        lock_m(&self.ctrl).last_discovery.iter()
+            .filter(|(_, &t)| now - t < 180)
+            .filter_map(|(k, _)| parse_mac(k.strip_suffix(":discovery")?))
+            .collect()
+    }
+
     /// Active agent mode: answer the queries a controller sends to a child,
     /// and consume the WSC / Channel / Policy frames that configure us.  This
     /// mirrors the controller-side query replies in `handle_frame` but marks
@@ -3066,12 +3067,12 @@ impl Engine {
                     if now - last >= 3 { c.last_discovery.insert(key, now); true } else { false }
                 };
                 if due {
-                    let r = m::topology_response_agent(&f.src, &al, f.msg_id, &bss);
+                    let r = m::topology_response_agent(&f.src, &al, f.msg_id, &bss, &self.agent_neighbors());
                     if let Err(e) = self.send_frame(&r) { self.log(format!("agent topo discovery reply: {e}")); }
                 }
             }
             m::TOPO_QUERY => {
-                let r = m::topology_response_agent(&f.src, &al, f.msg_id, &bss);
+                let r = m::topology_response_agent(&f.src, &al, f.msg_id, &bss, &self.agent_neighbors());
                 if let Err(e) = self.send_frame(&r) { self.log(format!("agent topo response: {e}")); }
             }
             m::HIGHER_LAYER_QUERY => {
@@ -3341,8 +3342,9 @@ impl Engine {
     }
 
     fn my_ip(&self) -> [u8; 4] {
+        let iface = lock_rd(&self.effective).main.scan_bridge();
         if let Ok(out) = std::process::Command::new("ip")
-            .args(["-4", "-o", "addr", "show", "br-lan"]).output() {
+            .args(["-4", "-o", "addr", "show", &iface]).output() {
             let text = String::from_utf8_lossy(&out.stdout);
             for tok in text.split_whitespace() {
                 if tok.contains('/') {

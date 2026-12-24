@@ -150,6 +150,9 @@ pub const ZTE_VENDOR_TOPO_HEX: &str = concat!(
 pub fn zte_identity_vendor() -> Tlv { tlv(T_VENDOR, hex_decode(ZTE_VENDOR_IDENTITY_HEX)) }
 pub fn zte_topo_vendor() -> Tlv { tlv(T_VENDOR, hex_decode(ZTE_VENDOR_TOPO_HEX)) }
 
+/// 国内版中兴固件的市场码（`P1905ComCfg.MarketSign`）。
+const ZTE_MARKET_SIGN: &[u8] = b"8000";
+
 /// Agent-mode identity.  The factory controller constants above carry the
 /// *master's* serial (`ZTEGDB4BA54FA2`) and model (`G100S-G-C`).  When our
 /// OpenWrt agent broadcasts Topology Notification with that identity, the
@@ -158,8 +161,8 @@ pub fn zte_topo_vendor() -> Tlv { tlv(T_VENDOR, hex_decode(ZTE_VENDOR_TOPO_HEX))
 /// distinct serial from our own AL MAC and use an agent-style model name so
 /// the master records us as a separate child.
 ///
-/// Wire layout is byte-for-byte the factory 164-byte vendor TLV; only the
-/// serial (sub 0x40 offset 0..32) and model (sub 0x40 offset 130..139) change.
+/// Wire layout is the factory 164-byte vendor TLV; only the serial (sub 0x40
+/// offset 0..32), model (sub 0x40 offset 130..139) and market sign change.
 pub fn zte_agent_vendor(al: &[u8; 6]) -> Tlv {
     let mut v = hex_decode(ZTE_VENDOR_IDENTITY_HEX);
     // sub 0x40: header at 6..9, value at 9..158 (149 bytes).
@@ -173,6 +176,11 @@ pub fn zte_agent_vendor(al: &[u8; 6]) -> Tlv {
     // model = "OpenWrt" padded to the 9-byte slot the factory uses.
     let model = b"OpenWrt  ";
     v[9 + 130..9 + 139].copy_from_slice(model);
+    // 市场码：主控开启"自组网 V2"（P1905ComCfg.Enable/MarketConfEn）时会比对它，
+    // 缺失则以 reason 2 丢弃我们的所有 1905 帧（BE7200 Pro+ 实测）。
+    v[9 + 143] = ZTE_MARKET_SIGN.len() as u8;
+    v.splice(9 + 144..9 + 144, ZTE_MARKET_SIGN.iter().copied());
+    v[8] += ZTE_MARKET_SIGN.len() as u8; // 子 TLV 0x40 的长度低字节
     tlv(T_VENDOR, v)
 }
 
@@ -431,6 +439,14 @@ pub fn topology_discovery_mid(src: &[u8; 6], mid: u16) -> Frame {
     ])
 }
 
+/// agent 角色的 Topology Discovery：带自己的身份而不是主控的。
+/// 主控凭 0x0000 建立链路邻居关系；只发 0x0001 的节点在 BE7200 上没有上级。
+pub fn topology_discovery_agent(src: &[u8; 6], mid: u16) -> Frame {
+    base(MCAST_1905, *src, TOPO_DISCOVERY, mid, vec![
+        tlv_al_mac(src), tlv_mac(src), zte_agent_vendor(src), eom(),
+    ])
+}
+
 /// Topology Notification (0x0001) broadcast by an agent when it joins or its
 /// topology changes.  The factory controller builds its mesh topology map from
 /// these announcements -- answering Topology Queries alone is not enough.  A
@@ -495,7 +511,8 @@ pub fn topology_response(dst: &[u8; 6], src: &[u8; 6], mid: u16,
 ///
 /// `bss` is `(radio_id, bssid, ssid)` triples; pass an empty slice before WSC.
 pub fn topology_response_agent(dst: &[u8; 6], src: &[u8; 6], mid: u16,
-                               bss: &[(String, [u8; 6], String)]) -> Frame {
+                               bss: &[(String, [u8; 6], String)],
+                               neighbors: &[[u8; 6]]) -> Frame {
     // Device Information: AL MAC + interface count + one 10-byte record per
     // interface (MAC, media type 0x09=WiFi / 0x00=Ethernet, status).
     let radios: Vec<(String, [u8; 6], String)> = bss.to_vec();
@@ -504,6 +521,12 @@ pub fn topology_response_agent(dst: &[u8; 6], src: &[u8; 6], mid: u16,
     info.extend_from_slice(src);
     info.extend_from_slice(&[0x00, 0x01, 0x00]); // Ethernet, connected
     let mut tlvs = vec![tlv(T_DEV_INFO, info), tlv_supported_service(&[0x01])];
+    // 1905 Neighbor：缺少它时主控认为我们不可达，会把节点从拓扑中清掉。
+    if !neighbors.is_empty() {
+        let mut v = src.to_vec();
+        for n in neighbors { v.extend_from_slice(n); v.push(0x00); }
+        tlvs.push(tlv(0x07, v));
+    }
 
     // AP Operational BSS: [radio count][radio id(6)][bss count(1)][bssid(6)][ssid len(1)][ssid]
     let mut groups: Vec<(String, Vec<([u8; 6], String)>)> = Vec::new();
