@@ -1089,7 +1089,7 @@ function renderTopology(box) {
 			'<circle cx="11" cy="13" r="3.5" class="ztm-dot ' + (n.online ? ' on' : '') + '"/>' +
 			'<text x="20" y="17" class="ztm-tn-name">' + esc(fitText(nodeName(n), 70)) + '</text>' +
 			'<text x="' + (childW - 9) + '" y="17" text-anchor="end" class="ztm-tn-cnt">' + _('终端') + '</text>' +
-			'<text x="11" y="38" class="ztm-tn-ip">' + esc(fitText(n.ip || n.mac || '—', 76)) + '</text>' +
+			'<text x="11" y="38" class="ztm-tn-ip">' + esc(fitText(n.ip || n.mac || '—', childW - 40)) + '</text>' +
 			'<text x="' + (childW - 9) + '" y="38" text-anchor="end" class="ztm-tn-cnt num">' + nClients.length + '</text></g>';
 	});
 	svg += '</svg>';
