@@ -3010,6 +3010,9 @@ impl Engine {
         let last_notify = lock_m(&self.ctrl).agent_last_notify;
         if last_notify == 0 || now - last_notify >= 15 {
             let al = self.al_mac();
+            // 主控凭 0x0000 建立与我们的邻居关系，只发 0x0001 不够。
+            let d = m::topology_discovery_agent(&al, self.next_mid());
+            if let Err(e) = self.send_frame(&d) { self.log(format!("agent topo discovery: {e}")); }
             let mid = self.next_mid();
             let r = m::topology_notification(&al, mid);
             match self.send_frame(&r) {
@@ -3040,6 +3043,16 @@ impl Engine {
         self.agent_start_search(next_band);
     }
 
+    /// 链路上的 1905 邻居：Discovery 不会被中继，所以近 3 分钟内直接收到过其
+    /// Discovery 的节点就是邻居（原厂发送间隔 60 秒）。
+    fn agent_neighbors(&self) -> Vec<[u8; 6]> {
+        let now = now_secs();
+        lock_m(&self.ctrl).last_discovery.iter()
+            .filter(|(_, &t)| now - t < 180)
+            .filter_map(|(k, _)| parse_mac(k.strip_suffix(":discovery")?))
+            .collect()
+    }
+
     /// Active agent mode: answer the queries a controller sends to a child,
     /// and consume the WSC / Channel / Policy frames that configure us.  This
     /// mirrors the controller-side query replies in `handle_frame` but marks
@@ -3066,12 +3079,12 @@ impl Engine {
                     if now - last >= 3 { c.last_discovery.insert(key, now); true } else { false }
                 };
                 if due {
-                    let r = m::topology_response_agent(&f.src, &al, f.msg_id, &bss);
+                    let r = m::topology_response_agent(&f.src, &al, f.msg_id, &bss, &self.agent_neighbors());
                     if let Err(e) = self.send_frame(&r) { self.log(format!("agent topo discovery reply: {e}")); }
                 }
             }
             m::TOPO_QUERY => {
-                let r = m::topology_response_agent(&f.src, &al, f.msg_id, &bss);
+                let r = m::topology_response_agent(&f.src, &al, f.msg_id, &bss, &self.agent_neighbors());
                 if let Err(e) = self.send_frame(&r) { self.log(format!("agent topo response: {e}")); }
             }
             m::HIGHER_LAYER_QUERY => {
@@ -3341,8 +3354,9 @@ impl Engine {
     }
 
     fn my_ip(&self) -> [u8; 4] {
+        let iface = lock_rd(&self.effective).main.scan_bridge();
         if let Ok(out) = std::process::Command::new("ip")
-            .args(["-4", "-o", "addr", "show", "br-lan"]).output() {
+            .args(["-4", "-o", "addr", "show", &iface]).output() {
             let text = String::from_utf8_lossy(&out.stdout);
             for tok in text.split_whitespace() {
                 if tok.contains('/') {

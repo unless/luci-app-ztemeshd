@@ -999,7 +999,8 @@ fn selftest() -> i32 {
     // de-duplicates us out of its topology view) and be stable per MAC.
     let av = map1905::zte_agent_vendor(&[0x98,0x1e,0x89,0x3b,0x24,0x20]);
     let mv = map1905::zte_identity_vendor();
-    check("agent vendor differs from master", av.value != mv.value && av.value.len() == 164);
+    check("agent vendor differs from master", av.value != mv.value && av.value.len() == 168);
+    check("agent vendor carries market sign", av.value[7..9] == [0x00, 0x99] && av.value[152..157] == *b"\x048000");
     check("agent vendor serial unique", av.value[9..41].to_vec() != mv.value[9..41].to_vec());
     let av2 = map1905::zte_agent_vendor(&[0x98,0x1e,0x89,0x3b,0x24,0x21]);
     check("agent vendor per-MAC", av.value != av2.value);
